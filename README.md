@@ -1,6 +1,6 @@
 # Aurora Keep
 
-Runs an installed Android app or game inside an isolated virtual display backed by a persistent Shizuku daemon, so it keeps running in the background — even while you switch to other apps, turn the screen off, or swipe Aurora Keep out of Recents.
+Runs an installed Android app or game inside an isolated virtual display backed by a persistent Shizuku daemon, so it keeps running in the background — even while you switch to other apps, lock the phone with the screen off (not powered off completely), or swipe Aurora Keep out of Recents.
 
 Unlike full Android emulators or virtual machines, Aurora Keep does not clone the OS or duplicate app storage. It runs a single active session using the app already installed on your phone.
 
@@ -49,6 +49,7 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 - [Shizuku](https://shizuku.rikka.app/) started via Wireless Debugging or ADB
 - **Unrestricted battery** (recommended so Android does not restrict background execution with the screen off)
 - **Notifications** on Android 13+ (for persistent session controls)
+- **Active internet connection** while the screen is off for online apps or games (disable OEM sleep policies that cut Wi-Fi or mobile data when locked; Aurora Keep itself runs locally and only uses the network for in-app update checks)
 - **Install unknown apps** (optional, only for in-app updates)
 
 ## Setup
@@ -83,7 +84,8 @@ Reuse the same keystore across releases so Android allows in-place updates from 
 ## Notes
 
 - Tested primarily on a Redmi 14C (MediaTek MT6769, HyperOS 3 / Android 16). Aggressive OEM battery savers may still throttle GPU or network activity after extended screen-off periods, and Android's low-memory killer can terminate apps when physical RAM runs out.
-- Shizuku stops when the phone reboots and needs to be started again (no root).
+- Locking the phone / turning the display off normally keeps the session alive; powering the phone off completely or restarting ends the session and stops Shizuku (which has to be started again after reboot, since no root is used).
+- Aurora Keep runs everything directly on your phone rather than on a cloud server, so keep the device online (Wi-Fi or mobile data allowed in sleep mode) if the app or game stays connected to a server.
 - Because this launches the real installed package rather than a cloned container, only one instance runs at a time.
 - If a game detects secondary virtual displays, debugging tools, or restricts automated tapping in its terms of service, keep **Auto-tap** off or avoid using it in competitive modes.
 - In-app updates only follow HTTPS downloads on GitHub release hosts and check the APK ZIP signature before passing the file to `PackageInstaller`.
