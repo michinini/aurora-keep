@@ -6,6 +6,24 @@ Unlike full Android emulators or virtual machines, Aurora Keep does not clone th
 
 > **Shizuku required.** No root access is needed, but [Shizuku](https://shizuku.rikka.app/) must be running (via Wireless Debugging or USB ADB) to host the virtual display daemon and forward input.
 
+<p align="center">
+  <img src="docs/screenshots/home-live.png" width="245" alt="Aurora Keep home screen with Roblox streaming live in the virtual display preview card" />
+  &nbsp;
+  <img src="docs/screenshots/home-idle.png" width="245" alt="Aurora Keep home screen when the virtual screen is idle and Shizuku is ready" />
+  &nbsp;
+  <img src="docs/screenshots/settings.png" width="245" alt="Aurora Keep settings tab showing Shizuku status, resolution, FPS caps, toggles, and version info" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/viewer-controls.png" width="372" alt="Fullscreen viewer displaying measured FPS, network throughput, and the expanded 7-action control bar" />
+  &nbsp;
+  <img src="docs/screenshots/viewer-autotap.png" width="372" alt="Fullscreen viewer showing the auto-tap interval panel and draggable crosshair target" />
+</p>
+
+<p align="center">
+  <sub>Top left: captured on a Redmi 14C (HyperOS 3 / Android 16). Remaining panels are UI renders mirroring the v1.2.2 layout.</sub>
+</p>
+
 ## Download
 
 Get the latest signed APK from [Releases](https://github.com/michinini/aurora-keep/releases/latest).
