@@ -16,8 +16,8 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 
 - Persistent Shizuku daemon (`daemon=true`) that owns the `VirtualDisplay`, CPU partial wake lock, task watchdog, and background surface parking, reconnecting automatically when you reopen Aurora Keep after swiping it from Recents
 - Binder `DeathRecipient` fallback that immediately swaps the virtual display onto a draining offscreen `64x64` `ImageReader` if the app process dies, preventing stalled render queues
-- Live preview card on the Home tab showing the active display in real time; tap anywhere on the card to open fullscreen, or return via **Home** inside the viewer bar without interrupting the session
-- Automatic portrait and landscape rotation in both the fullscreen viewer and the Home preview card, keeping density locked across orientation swaps
+- Live preview card on the Home tab showing the active display in real time; double-tap the card (or tap **Fullscreen**) to open it fullscreen, and return via **Home** inside the viewer bar without interrupting the session
+- Automatic portrait and landscape rotation inside the fullscreen viewer while keeping the Home tab locked upright (horizontal streams frame centered at full width inside the preview card, with display density locked across swaps)
 - Single active session by design, with a confirmation prompt before switching away from a running app
 - Translucent **Tap to view again** overlay when returning to the fullscreen viewer after more than 30 seconds away while leaving the session active underneath
 - Real measured FPS (counted from unique `TextureView` frame timestamps while viewing, and acquired `ImageReader` buffers while parked) alongside live network throughput (`TrafficStats`)

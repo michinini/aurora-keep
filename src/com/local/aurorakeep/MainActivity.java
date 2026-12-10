@@ -36,7 +36,9 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -470,13 +472,22 @@ public final class MainActivity extends Activity {
             }
         });
         heroCard.setClipToOutline(true);
-        heroCard.setOnClickListener(v -> {
-            if (KeepService.hasActiveSession()) {
-                openFullscreenViewer();
-            } else {
-                launchPrimaryLibraryApp();
+        final GestureDetector cardGestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(MotionEvent e) {
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
+                if (KeepService.hasActiveSession()) {
+                    openFullscreenViewer();
+                    return true;
+                }
+                return false;
             }
         });
+        heroCard.setOnTouchListener((v, ev) -> cardGestures.onTouchEvent(ev));
         heroCard.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
                 applyPreviewTransform();
@@ -568,7 +579,7 @@ public final class MainActivity extends Activity {
         ltbLp.topMargin = UiKit.dp(this, 16);
         heroCard.addView(liveTopBadge, ltbLp);
 
-        liveHintChip = text("Tap for fullscreen", 11.2f, 0xCCEEF2F5, TF_REG);
+        liveHintChip = text("Double-tap", 11.2f, 0xCCEEF2F5, TF_REG);
         liveHintChip.setBackground(UiKit.roundRect(0x7A0B1016, UiKit.dpf(this, 14)));
         liveHintChip.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 5), UiKit.dp(this, 10), UiKit.dp(this, 5));
         FrameLayout.LayoutParams lhcLp = new FrameLayout.LayoutParams(
@@ -933,40 +944,32 @@ public final class MainActivity extends Activity {
     }
 
     private void syncHomeOrientation() {
-        KeepProtocol.Snapshot sn = KeepService.getSnapshot();
-        boolean wantLand = (activeTab == TAB_DEVICE && sn != null && sn.landscape);
-        if (appliedHomeLand == null || appliedHomeLand != wantLand) {
-            appliedHomeLand = wantLand;
-            setRequestedOrientation(wantLand
-                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        if (appliedHomeLand == null || appliedHomeLand) {
+            appliedHomeLand = false;
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }
-        applyChromeDensity(getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE || wantLand);
+        applyChromeDensity(false);
     }
 
     private void applyChromeDensity(boolean land) {
-        if (brandBar != null) {
-            brandBar.setVisibility(land ? View.GONE : View.VISIBLE);
-        }
-        if (deviceToolbar != null) {
-            deviceToolbar.setPadding(0, land ? UiKit.dp(this, 8) : 0, 0, land ? UiKit.dp(this, 8) : UiKit.dp(this, 14));
-        }
+        if (brandBar != null) brandBar.setVisibility(View.VISIBLE);
+        if (deviceToolbar != null) deviceToolbar.setPadding(0, 0, 0, UiKit.dp(this, 14));
         if (navWrap != null && navPill != null) {
-            int side = UiKit.dp(this, land ? 140 : 22);
-            navWrap.setPadding(side, UiKit.dp(this, land ? 6 : 10), side, UiKit.dp(this, land ? 8 : 16));
+            int side = UiKit.dp(this, 22);
+            navWrap.setPadding(side, UiKit.dp(this, 10), side, UiKit.dp(this, 16));
             ViewGroup.LayoutParams np = navPill.getLayoutParams();
-            int h = UiKit.dp(this, land ? 44 : 56);
+            int h = UiKit.dp(this, 56);
             if (np.height != h) {
                 np.height = h;
                 navPill.setLayoutParams(np);
             }
         }
         if (cardFoot != null) {
-            cardFoot.setPadding(UiKit.dp(this, 18), 0, UiKit.dp(this, 16), UiKit.dp(this, land ? 12 : 18));
+            cardFoot.setPadding(UiKit.dp(this, 18), 0, UiKit.dp(this, 16), UiKit.dp(this, 18));
         }
     }
 
-    /** Fills the rounded preview card edge-to-edge whenever card and stream share the same orientation. */
+    /** Keeps Home strictly portrait: vertical streams fill the card; horizontal games render full-width centered. */
     private void applyPreviewTransform() {
         KeepProtocol.Snapshot sn = KeepService.getSnapshot();
         if (previewTv == null || sn == null) return;
@@ -974,15 +977,29 @@ public final class MainActivity extends Activity {
         int vw = sn.vdW, vh = sn.vdH;
         if (cw <= 0 || ch <= 0 || vw <= 0 || vh <= 0) return;
 
-        boolean sameOrient = (vw <= vh) == (cw <= ch);
-        float scale = sameOrient
-                ? Math.max((float) cw / vw, (float) ch / vh)
-                : Math.min((float) cw / vw, (float) ch / vh);
-        float sx = (vw * scale) / cw;
-        float sy = (vh * scale) / ch;
-        Matrix m = new Matrix();
-        m.setScale(sx, sy, cw * 0.5f, ch * 0.5f);
-        previewTv.setTransform(m);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) previewTv.getLayoutParams();
+        if (vw > vh) {
+            int targetW = cw;
+            int targetH = Math.max(1, Math.min(ch, Math.round(cw * ((float) vh / vw))));
+            if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
+                lp.width = targetW;
+                lp.height = targetH;
+                lp.gravity = Gravity.CENTER;
+                previewTv.setLayoutParams(lp);
+            }
+            previewTv.setTransform(new Matrix());
+        } else {
+            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT || lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.gravity = Gravity.CENTER;
+                previewTv.setLayoutParams(lp);
+            }
+            float scale = Math.max((float) cw / vw, (float) ch / vh);
+            Matrix m = new Matrix();
+            m.setScale((vw * scale) / cw, (vh * scale) / ch, cw * 0.5f, ch * 0.5f);
+            previewTv.setTransform(m);
+        }
     }
 
     private String sampleNetSpeed() {
@@ -1075,7 +1092,8 @@ public final class MainActivity extends Activity {
 
         main.removeCallbacks(uiTicker);
         if (active) {
-            ambientBg.setVisibility(View.GONE);
+            boolean showBackdrop = (sn == null || sn.landscape);
+            ambientBg.setVisibility(showBackdrop ? View.VISIBLE : View.GONE);
             idleOverlay.setVisibility(View.GONE);
             previewTv.setVisibility(View.VISIBLE);
             liveTopBadge.setVisibility(View.VISIBLE);
