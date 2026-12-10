@@ -1,0 +1,75 @@
+# Aurora Keep
+
+Runs an installed Android app or game inside an isolated virtual display backed by a persistent Shizuku daemon, so it keeps running in the background — even while you switch to other apps, turn the screen off, or swipe Aurora Keep out of Recents.
+
+Unlike full Android emulators or virtual machines, Aurora Keep does not clone the OS or duplicate app storage. It runs a single active session using the app already installed on your phone.
+
+> **Shizuku required.** No root access is needed, but [Shizuku](https://shizuku.rikka.app/) must be running (via Wireless Debugging or USB ADB) to host the virtual display daemon and forward input.
+
+## Download
+
+Get the latest signed APK from [Releases](https://github.com/michinini/aurora-keep/releases/latest).
+
+Aurora Keep checks GitHub Releases automatically when opened and displays an inline update prompt with download progress. Tapping **Update** downloads the APK into private app cache and installs it through Android's `PackageInstaller` once **Install unknown apps** is enabled.
+
+## Features
+
+- Persistent Shizuku daemon (`daemon=true`) that owns the `VirtualDisplay`, CPU partial wake lock, task watchdog, and background surface parking, reconnecting automatically when you reopen Aurora Keep after swiping it from Recents
+- Binder `DeathRecipient` fallback that immediately swaps the virtual display onto a draining offscreen `64x64` `ImageReader` if the app process dies, preventing stalled render queues
+- Live preview card on the Home tab showing the active display in real time; tap anywhere on the card to open fullscreen, or return via **Home** inside the viewer bar without interrupting the session
+- Automatic portrait and landscape rotation in both the fullscreen viewer and the Home preview card, keeping density locked across orientation swaps
+- Single active session by design, with a confirmation prompt before switching away from a running app
+- Translucent **Tap to view again** overlay when returning to the fullscreen viewer after more than 30 seconds away while leaving the session active underneath
+- Real measured FPS (counted from unique `TextureView` frame timestamps while viewing, and acquired `ImageReader` buffers while parked) alongside live network throughput (`TrafficStats`)
+- Optional per-session auto-tap with a draggable target marker, test trigger, and intervals from `2 s` to `15 m` executed inside the Shizuku daemon so it keeps firing in the background or with the screen off (off by default)
+- Adjustable internal resolution (`45%`, `60%`, `75%`, `100%`), active FPS cap (`30`, `60`, `Auto`), background FPS cap (`5`, `10`, `15`, `30`), and an optional performance toggle (`deviceidle whitelist`, background app-ops, standby bucket `active`, `cmd game mode performance`, and fixed performance mode reverted when stopped)
+- Plain Java built directly with Android SDK command-line tools (no Gradle wrapper)
+
+## Requirements
+
+- Android 11 (API 30) or newer
+- [Shizuku](https://shizuku.rikka.app/) started via Wireless Debugging or ADB
+- **Unrestricted battery** (recommended so Android does not restrict background execution with the screen off)
+- **Notifications** on Android 13+ (for persistent session controls)
+- **Install unknown apps** (optional, only for in-app updates)
+
+## Setup
+
+1. Install and start **Shizuku**.
+2. Install `AuroraKeep.apk` from [Releases](https://github.com/michinini/aurora-keep/releases/latest).
+3. Open **Settings** inside Aurora Keep to approve Shizuku, enable unrestricted battery, and allow notifications.
+4. Pick the app or game you want in **Apps** (or from the **Device** screen) to start a session.
+5. In the fullscreen viewer, tap the thin pill along the right edge for **Home**, **Back**, **Rotate**, **Auto-tap**, **FPS**, **Hide**, and **Stop**.
+
+Pressing **Hide** (or leaving via Android gestures / turning off the screen) keeps the session alive. Pressing **Stop** ends the virtual display, force-stops the target app, releases locks, and reverts performance flags.
+
+## Building from source
+
+Requires `aapt2`, `javac` (JDK 11 target), `d8`, `apksigner`, Python 3 (for 4-byte ZIP alignment of `resources.arsc` and `classes*.dex`), and an Android SDK stub JAR (`tools/android.jar`, API 35 tested, or override with `ANDROID_JAR`). Shizuku 13.1.5 bindings are included in `libs/`.
+
+```sh
+sh build.sh
+```
+
+To sign with your own keystore:
+
+```sh
+KEYSTORE_PATH=/path/to/release.jks \
+KEY_ALIAS=mykey \
+KEYSTORE_PASS=changeit \
+sh build.sh
+```
+
+Reuse the same keystore across releases so Android allows in-place updates from the built-in updater.
+
+## Notes
+
+- Tested primarily on a Redmi 14C (MediaTek MT6769, HyperOS 3 / Android 16). Aggressive OEM battery savers may still throttle GPU or network activity after extended screen-off periods, and Android's low-memory killer can terminate apps when physical RAM runs out.
+- Shizuku stops when the phone reboots and needs to be started again (no root).
+- Because this launches the real installed package rather than a cloned container, only one instance runs at a time.
+- If a game detects secondary virtual displays, debugging tools, or restricts automated tapping in its terms of service, keep **Auto-tap** off or avoid using it in competitive modes.
+- In-app updates only follow HTTPS downloads on GitHub release hosts and check the APK ZIP signature before passing the file to `PackageInstaller`.
+
+## License
+
+[MIT](LICENSE)

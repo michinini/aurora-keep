@@ -1,0 +1,915 @@
+package com.local.aurorakeep;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.pm.ActivityInfo;
+import android.graphics.PixelFormat;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Persistent Shizuku UserService daemon (uid=2000, daemon=true).
+ * Holds authoritative session state, VirtualDisplay (ALWAYS_UNLOCKED), offscreen draining ImageReader,
+ * CPU partial wake lock, background auto-tap schedule, and empty-display watchdog so the active app
+ * keeps running even if Aurora Keep is swiped out of Recents and killed.
+ */
+public final class KeepUserService extends Binder {
+    // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL | TRUSTED | ALWAYS_UNLOCKED
+    private static final int VD_FLAGS_PRIMARY  = 1 | 8 | 64 | 256 | 1024 | 4096;
+    private static final int VD_FLAGS_FALLBACK = 1 | 8 | 64 | 256 | 1024;
+
+    private static final Set<String> PROTECTED_PKGS = new HashSet<>(Arrays.asList(
+            "android",
+            "com.android.systemui",
+            "com.android.phone",
+            "com.miui.home",
+            "com.local.aurorakeep",
+            "com.local.oneedge",
+            "moe.shizuku.privileged.api"
+    ));
+
+    private static final class Session {
+        final int displayId;
+        final VirtualDisplay vd;
+        final String pkg;
+        final int baseShortPx;
+        final int baseLongPx;
+        final int baseDpi;
+        final int activeFps;
+        final int afkFps;
+        final boolean perfMode;
+        final long startedAtMs;
+
+        Surface clientSurface;
+        ImageReader parkingReader;
+        Surface parkingSurface;
+
+        volatile int bufW;
+        volatile int bufH;
+        volatile boolean landscape;
+        volatile boolean autoRotate;
+        volatile int rotation;
+        volatile long leftViewerAtMs;
+
+        volatile boolean autoTapRunning;
+        volatile int autoTapIntervalSec;
+        volatile float tapNormX;
+        volatile float tapNormY;
+        volatile long tapCount;
+        volatile long nextTapAtMs;
+
+        boolean everSawTask;
+        int emptyPolls;
+        final AtomicInteger parkedFrames = new AtomicInteger(0);
+        long parkedWindowStartMs = SystemClock.elapsedRealtime();
+        int lastParkedFps = 0;
+
+        Session(int displayId, VirtualDisplay vd, String pkg, int shortPx, int longPx, int dpi,
+                boolean landscape, int activeFps, int afkFps, boolean perfMode, boolean autoRotate,
+                float tapX, float tapY, int tapIntervalSec, Surface clientSurface) {
+            this.displayId = displayId;
+            this.vd = vd;
+            this.pkg = pkg;
+            this.baseShortPx = shortPx;
+            this.baseLongPx = longPx;
+            this.baseDpi = dpi;
+            this.landscape = landscape;
+            this.bufW = landscape ? longPx : shortPx;
+            this.bufH = landscape ? shortPx : longPx;
+            this.activeFps = activeFps;
+            this.afkFps = afkFps;
+            this.perfMode = perfMode;
+            this.autoRotate = autoRotate;
+            this.tapNormX = clampF(tapX, 0.03f, 0.97f);
+            this.tapNormY = clampF(tapY, 0.05f, 0.95f);
+            this.autoTapIntervalSec = clamp(tapIntervalSec, 2, 1800);
+            this.clientSurface = clientSurface;
+            this.startedAtMs = SystemClock.elapsedRealtime();
+            this.leftViewerAtMs = clientSurface != null ? 0L : this.startedAtMs;
+            this.rotation = Surface.ROTATION_0;
+        }
+    }
+
+    private final Object lock = new Object();
+    private final ExecutorService ioExec = Executors.newSingleThreadExecutor(r -> daemonThread(r, "keepd-io"));
+    private final ScheduledExecutorService tapExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-tap"));
+    private final ScheduledExecutorService watchExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-watch"));
+
+    private HandlerThread parkThread;
+    private Handler parkHandler;
+    private Context shellCtx;
+    private Object dmGlobal;
+    private Method dmgCreate;
+    private Object imGlobal;
+    private Method imInject;
+    private Method setDisplayIdMethod;
+    private boolean initialized;
+
+    private Session active;
+    private ScheduledFuture<?> tapFuture;
+    private ScheduledFuture<?> watchFuture;
+    private PowerManager.WakeLock daemonWakeLock;
+
+    private IBinder clientToken;
+    private final DeathRecipient clientDeath = () -> {
+        // Aurora Keep process exited or was swiped from Recents: immediately swap to draining offscreen surface
+        // so the VirtualDisplay never stalls against a dead BufferQueue consumer.
+        synchronized (lock) {
+            clientToken = null;
+            if (active != null) {
+                if (active.leftViewerAtMs <= 0L) {
+                    active.leftViewerAtMs = SystemClock.elapsedRealtime();
+                }
+                attachSurfaceLocked(active, null, active.afkFps);
+            }
+        }
+    };
+
+    public KeepUserService() { ensureInit(); }
+    public KeepUserService(Context context) { this.shellCtx = context; ensureInit(); }
+
+    private static Thread daemonThread(Runnable r, String name) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        return t;
+    }
+
+    private synchronized void ensureInit() {
+        if (initialized) return;
+        try {
+            if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
+            if (shellCtx == null) {
+                Class<?> atCls = Class.forName("android.app.ActivityThread");
+                Object at = atCls.getDeclaredMethod("currentActivityThread").invoke(null);
+                if (at == null) at = atCls.getDeclaredMethod("systemMain").invoke(null);
+                Context sysCtx = (Context) atCls.getDeclaredMethod("getSystemContext").invoke(at);
+                shellCtx = sysCtx.createPackageContext("com.android.shell", 0);
+            } else {
+                try { shellCtx = shellCtx.createPackageContext("com.android.shell", 0); } catch (Throwable ignored) {}
+            }
+            Class<?> dmCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            dmGlobal = dmCls.getMethod("getInstance").invoke(null);
+            for (Method m : dmCls.getDeclaredMethods()) {
+                if ("createVirtualDisplay".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length >= 3 && pts[2].getName().endsWith("VirtualDisplayConfig")) {
+                        m.setAccessible(true);
+                        dmgCreate = m;
+                        break;
+                    }
+                }
+            }
+            Class<?> imCls;
+            try { imCls = Class.forName("android.hardware.input.InputManagerGlobal"); }
+            catch (ClassNotFoundException e) { imCls = Class.forName("android.hardware.input.InputManager"); }
+            imGlobal = imCls.getMethod("getInstance").invoke(null);
+            imInject = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
+            setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+            initialized = dmgCreate != null;
+        } catch (Throwable ignored) {}
+    }
+
+    private synchronized Handler ensureParkingHandler() {
+        if (parkHandler == null) {
+            parkThread = new HandlerThread("keepd-park");
+            parkThread.setDaemon(true);
+            parkThread.start();
+            parkHandler = new Handler(parkThread.getLooper());
+        }
+        return parkHandler;
+    }
+
+    private Surface getOrCreateParkingLocked(Session s) {
+        if (s.parkingSurface != null && s.parkingSurface.isValid()) return s.parkingSurface;
+        releaseParkingLocked(s);
+        try {
+            ImageReader reader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2);
+            reader.setOnImageAvailableListener(r -> {
+                Image img = null;
+                try {
+                    img = r.acquireLatestImage();
+                    if (img != null) s.parkedFrames.incrementAndGet();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (img != null) try { img.close(); } catch (Throwable ignored) {}
+                }
+            }, ensureParkingHandler());
+            s.parkingReader = reader;
+            s.parkingSurface = reader.getSurface();
+            return s.parkingSurface;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseParkingLocked(Session s) {
+        s.parkingSurface = null;
+        if (s.parkingReader != null) {
+            try { s.parkingReader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            try { s.parkingReader.close(); } catch (Throwable ignored) {}
+            s.parkingReader = null;
+        }
+    }
+
+    private void attachSurfaceLocked(Session s, Surface newSurface, int targetFps) {
+        Surface oldClient = s.clientSurface;
+        if (newSurface != null && newSurface.isValid()) {
+            s.clientSurface = newSurface;
+            try { s.vd.setSurface(newSurface); } catch (Throwable ignored) {}
+            if (oldClient != null && oldClient != newSurface) {
+                try { oldClient.release(); } catch (Throwable ignored) {}
+            }
+            releaseParkingLocked(s);
+        } else {
+            if (newSurface != null) try { newSurface.release(); } catch (Throwable ignored) {}
+            Surface park = getOrCreateParkingLocked(s);
+            s.parkedFrames.set(0);
+            s.parkedWindowStartMs = SystemClock.elapsedRealtime();
+            s.lastParkedFps = 0;
+            s.clientSurface = null;
+            try { s.vd.setSurface(park); } catch (Throwable ignored) {}
+            if (oldClient != null) {
+                try { oldClient.release(); } catch (Throwable ignored) {}
+            }
+        }
+        if (targetFps >= 0) {
+            try { s.vd.getClass().getMethod("setRequestedRefreshRate", float.class).invoke(s.vd, (float) targetFps); }
+            catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws android.os.RemoteException {
+        try {
+            switch (code) {
+                case KeepProtocol.TX_REGISTER_CLIENT: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    registerClient(data.readStrongBinder());
+                    reply.writeNoException();
+                    return true;
+                }
+                case KeepProtocol.TX_START_SESSION: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    String selfPkg = data.readString();
+                    String targetPkg = data.readString();
+                    String activity = data.readString();
+                    int shortPx = evenClamp(data.readInt(), 240, 2400);
+                    int longPx = evenClamp(data.readInt(), 360, 2400);
+                    int dpi = clamp(data.readInt(), 96, 560);
+                    boolean initLand = data.readInt() != 0;
+                    int activeFps = clamp(data.readInt(), 0, 120);
+                    int afkFps = clamp(data.readInt(), 5, 60);
+                    boolean perfMode = data.readInt() != 0;
+                    boolean autoRot = data.readInt() != 0;
+                    float tapX = data.readFloat();
+                    float tapY = data.readFloat();
+                    int tapSec = data.readInt();
+                    Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                    int did = startSession(selfPkg, targetPkg, activity, shortPx, longPx, dpi,
+                            initLand, activeFps, afkFps, perfMode, autoRot, tapX, tapY, tapSec, s);
+                    reply.writeNoException();
+                    reply.writeInt(did);
+                    return true;
+                }
+                case KeepProtocol.TX_GET_SNAPSHOT: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    reply.writeNoException();
+                    writeSnapshot(reply);
+                    return true;
+                }
+                case KeepProtocol.TX_SET_SURFACE: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                    int fps = clamp(data.readInt(), 0, 120);
+                    boolean markLeft = data.readInt() != 0;
+                    synchronized (lock) {
+                        if (active == null) {
+                            if (s != null) try { s.release(); } catch (Throwable ignored) {}
+                        } else {
+                            if (s != null && s.isValid()) {
+                                active.leftViewerAtMs = 0L;
+                            } else if (markLeft && active.leftViewerAtMs <= 0L) {
+                                active.leftViewerAtMs = SystemClock.elapsedRealtime();
+                            }
+                            attachSurfaceLocked(active, s, fps);
+                        }
+                    }
+                    reply.writeNoException();
+                    return true;
+                }
+                case KeepProtocol.TX_SET_LANDSCAPE: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    boolean land = data.readInt() != 0;
+                    boolean disableAuto = data.readInt() != 0;
+                    synchronized (lock) {
+                        if (active != null) {
+                            if (disableAuto && active.autoRotate) {
+                                active.autoRotate = false;
+                                configureRotationPolicy(active.displayId, false);
+                            }
+                            if (active.landscape != land) {
+                                active.landscape = land;
+                                active.bufW = land ? active.baseLongPx : active.baseShortPx;
+                                active.bufH = land ? active.baseShortPx : active.baseLongPx;
+                                active.rotation = Surface.ROTATION_0;
+                                try { active.vd.resize(active.bufW, active.bufH, active.baseDpi); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                    reply.writeNoException();
+                    return true;
+                }
+                case KeepProtocol.TX_SET_AUTO_ROT: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    boolean auto = data.readInt() != 0;
+                    int did = -1;
+                    synchronized (lock) {
+                        if (active != null) {
+                            active.autoRotate = auto;
+                            did = active.displayId;
+                        }
+                    }
+                    if (did > 0) configureRotationPolicy(did, auto);
+                    return true;
+                }
+                case KeepProtocol.TX_SET_AUTOTAP: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    boolean run = data.readInt() != 0;
+                    float nx = clampF(data.readFloat(), 0.03f, 0.97f);
+                    float ny = clampF(data.readFloat(), 0.05f, 0.95f);
+                    int sec = clamp(data.readInt(), 2, 1800);
+                    synchronized (lock) {
+                        if (active != null) {
+                            boolean wasRunning = active.autoTapRunning;
+                            boolean intervalChanged = active.autoTapIntervalSec != sec;
+                            active.tapNormX = nx;
+                            active.tapNormY = ny;
+                            active.autoTapIntervalSec = sec;
+                            active.autoTapRunning = run;
+                            if (run && (!wasRunning || intervalChanged)) {
+                                if (!wasRunning) active.tapCount = 0L;
+                                rescheduleTapLocked(active);
+                            } else if (!run && wasRunning) {
+                                cancelTapLocked(active);
+                            }
+                        }
+                    }
+                    reply.writeNoException();
+                    return true;
+                }
+                case KeepProtocol.TX_FIRE_TAP_NOW: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    dispatchTap(false);
+                    return true;
+                }
+                case KeepProtocol.TX_INJECT_MOTION: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    MotionEvent ev = MotionEvent.CREATOR.createFromParcel(data);
+                    try { injectMotion(ev); } finally { ev.recycle(); }
+                    return true;
+                }
+                case KeepProtocol.TX_INJECT_KEY: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    int key = data.readInt();
+                    ioExec.execute(() -> injectKey(key));
+                    return true;
+                }
+                case KeepProtocol.TX_STOP_SESSION: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    boolean force = data.readInt() != 0;
+                    stopActiveSession(force);
+                    reply.writeNoException();
+                    return true;
+                }
+            }
+            return super.onTransact(code, data, reply, flags);
+        } catch (Throwable t) {
+            if (reply != null && (flags & IBinder.FLAG_ONEWAY) == 0) {
+                reply.writeException(new IllegalStateException(t.toString()));
+            }
+            return true;
+        }
+    }
+
+    private void registerClient(IBinder token) {
+        synchronized (lock) {
+            if (clientToken != null) {
+                try { clientToken.unlinkToDeath(clientDeath, 0); } catch (Throwable ignored) {}
+                clientToken = null;
+            }
+            if (token != null) {
+                try {
+                    token.linkToDeath(clientDeath, 0);
+                    clientToken = token;
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private int startSession(String selfPkg, String targetPkg, String act,
+                             int shortPx, int longPx, int dpi, boolean initLand,
+                             int activeFps, int afkFps, boolean perfMode, boolean autoRot,
+                             float tapX, float tapY, int tapSec, Surface initialSurface) {
+        ensureInit();
+        if (!initialized || dmgCreate == null) {
+            if (initialSurface != null) try { initialSurface.release(); } catch (Throwable ignored) {}
+            return -1;
+        }
+        stopActiveSession(true);
+
+        int w = initLand ? longPx : shortPx;
+        int h = initLand ? shortPx : longPx;
+        int fps = (initialSurface != null && initialSurface.isValid()) ? activeFps : afkFps;
+
+        ImageReader bootReader = null;
+        final AtomicInteger bootCounter = new AtomicInteger(0);
+        Surface attachSurface = (initialSurface != null && initialSurface.isValid()) ? initialSurface : null;
+        if (attachSurface == null) {
+            try {
+                bootReader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2);
+                bootReader.setOnImageAvailableListener(r -> {
+                    Image img = null;
+                    try {
+                        img = r.acquireLatestImage();
+                        if (img != null) bootCounter.incrementAndGet();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (img != null) try { img.close(); } catch (Throwable ignored) {}
+                    }
+                }, ensureParkingHandler());
+                attachSurface = bootReader.getSurface();
+            } catch (Throwable ignored) {}
+        }
+
+        VirtualDisplay vd = null;
+        try {
+            Class<?> bCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+            Constructor<?> ctor = bCls.getConstructor(String.class, int.class, int.class, int.class);
+            String label = "AuroraKeep_" + (targetPkg != null ? targetPkg : "session");
+            for (int fl : new int[]{VD_FLAGS_PRIMARY, VD_FLAGS_FALLBACK}) {
+                try {
+                    Object b = ctor.newInstance(label, w, h, dpi);
+                    bCls.getMethod("setFlags", int.class).invoke(b, fl);
+                    if (fps > 0) {
+                        try { bCls.getMethod("setRequestedRefreshRate", float.class).invoke(b, (float) fps); }
+                        catch (Throwable ignored) {}
+                    }
+                    if (attachSurface != null) bCls.getMethod("setSurface", Surface.class).invoke(b, attachSurface);
+                    Object cfg = bCls.getMethod("build").invoke(b);
+                    Object[] args = new Object[dmgCreate.getParameterCount()];
+                    args[0] = shellCtx;
+                    args[2] = cfg;
+                    vd = (VirtualDisplay) dmgCreate.invoke(dmGlobal, args);
+                    if (vd != null && vd.getDisplay() != null) break;
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        if (vd == null || vd.getDisplay() == null) {
+            if (initialSurface != null) try { initialSurface.release(); } catch (Throwable ignored) {}
+            if (bootReader != null) try { bootReader.close(); } catch (Throwable ignored) {}
+            return -1;
+        }
+
+        int did = vd.getDisplay().getDisplayId();
+        Session s = new Session(did, vd, targetPkg != null ? targetPkg : "",
+                shortPx, longPx, dpi, initLand, activeFps, afkFps, perfMode, autoRot,
+                tapX, tapY, tapSec, bootReader == null ? attachSurface : null);
+        if (bootReader != null) {
+            s.parkingReader = bootReader;
+            s.parkingSurface = attachSurface;
+        }
+        synchronized (lock) {
+            active = s;
+            acquireWakeLockLocked();
+            startWatchdogLocked();
+        }
+        configureRotationPolicy(did, autoRot);
+        ioExec.execute(() -> {
+            applyPolicies(selfPkg, targetPkg, perfMode);
+            launchApp(did, targetPkg, act);
+        });
+        return did;
+    }
+
+    private void writeSnapshot(Parcel reply) {
+        Session s;
+        int parkedFps = -1;
+        synchronized (lock) {
+            s = active;
+            if (s == null) {
+                reply.writeInt(-1);
+                return;
+            }
+            if (s.clientSurface == null) {
+                long now = SystemClock.elapsedRealtime();
+                long elapsed = now - s.parkedWindowStartMs;
+                if (elapsed >= 400L) {
+                    s.lastParkedFps = Math.round(s.parkedFrames.getAndSet(0) * 1000f / elapsed);
+                    s.parkedWindowStartMs = now;
+                }
+                parkedFps = s.lastParkedFps;
+            }
+        }
+        int desiredOrient = s.autoRotate ? queryDesiredOrientation(s) : 0;
+        reply.writeInt(s.displayId);
+        reply.writeString(s.pkg);
+        reply.writeInt(s.baseShortPx);
+        reply.writeInt(s.baseLongPx);
+        reply.writeInt(s.baseDpi);
+        reply.writeInt(s.bufW);
+        reply.writeInt(s.bufH);
+        reply.writeInt(s.landscape ? 1 : 0);
+        reply.writeInt(s.autoRotate ? 1 : 0);
+        reply.writeInt(s.perfMode ? 1 : 0);
+        reply.writeLong(s.startedAtMs);
+        reply.writeLong(s.leftViewerAtMs);
+        reply.writeInt(s.autoTapRunning ? 1 : 0);
+        reply.writeInt(s.autoTapIntervalSec);
+        reply.writeFloat(s.tapNormX);
+        reply.writeFloat(s.tapNormY);
+        reply.writeLong(s.tapCount);
+        reply.writeLong(s.nextTapAtMs);
+        reply.writeInt(parkedFps);
+        reply.writeInt(desiredOrient);
+    }
+
+    private void rescheduleTapLocked(Session s) {
+        cancelTapLocked(s);
+        if (!s.autoTapRunning) return;
+        final long periodMs = s.autoTapIntervalSec * 1000L;
+        s.nextTapAtMs = SystemClock.elapsedRealtime() + periodMs;
+        tapFuture = tapExec.scheduleAtFixedRate(() -> dispatchTap(true), periodMs, periodMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelTapLocked(Session s) {
+        if (s != null) s.nextTapAtMs = 0L;
+        if (tapFuture != null) {
+            try { tapFuture.cancel(false); } catch (Throwable ignored) {}
+            tapFuture = null;
+        }
+    }
+
+    private void dispatchTap(boolean scheduled) {
+        final float cx;
+        final float cy;
+        synchronized (lock) {
+            if (active == null || active.bufW <= 0 || active.bufH <= 0) return;
+            if (scheduled && !active.autoTapRunning) return;
+            cx = active.tapNormX * active.bufW;
+            cy = active.tapNormY * active.bufH;
+            if (scheduled) {
+                active.tapCount++;
+                active.nextTapAtMs = SystemClock.elapsedRealtime() + active.autoTapIntervalSec * 1000L;
+            }
+        }
+        tapExec.execute(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0);
+            try { injectMotion(down); } finally { down.recycle(); }
+            tapExec.schedule(() -> {
+                MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx, cy, 0);
+                try { injectMotion(up); } finally { up.recycle(); }
+            }, 55L, TimeUnit.MILLISECONDS);
+        });
+    }
+
+    private void startWatchdogLocked() {
+        stopWatchdogLocked();
+        watchFuture = watchExec.scheduleWithFixedDelay(() -> {
+            try {
+                Session s;
+                synchronized (lock) { s = active; }
+                if (s == null) return;
+                int live = queryLiveTask(s.displayId);
+                if (live == 1) {
+                    s.everSawTask = true;
+                    s.emptyPolls = 0;
+                } else if (live == 0) {
+                    s.emptyPolls++;
+                    long age = SystemClock.elapsedRealtime() - s.startedAtMs;
+                    if ((s.everSawTask && s.emptyPolls >= 3) || (!s.everSawTask && age >= 14_000L && s.emptyPolls >= 3)) {
+                        stopActiveSession(false);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, 3500L, 1500L, TimeUnit.MILLISECONDS);
+    }
+
+    private void stopWatchdogLocked() {
+        if (watchFuture != null) {
+            try { watchFuture.cancel(false); } catch (Throwable ignored) {}
+            watchFuture = null;
+        }
+    }
+
+    private void stopActiveSession(boolean forceStop) {
+        Session s;
+        synchronized (lock) {
+            s = active;
+            active = null;
+            cancelTapLocked(s);
+            stopWatchdogLocked();
+            releaseWakeLockLocked();
+        }
+        if (s == null) return;
+        Set<String> toStop = new LinkedHashSet<>();
+        if (forceStop) {
+            if (!s.pkg.isEmpty()) toStop.add(s.pkg);
+            removeTasksOnDisplay(s.displayId, toStop);
+        }
+        synchronized (s) {
+            try { s.vd.setSurface(null); } catch (Throwable ignored) {}
+            try { s.vd.release(); } catch (Throwable ignored) {}
+            if (s.clientSurface != null) {
+                try { s.clientSurface.release(); } catch (Throwable ignored) {}
+                s.clientSurface = null;
+            }
+            releaseParkingLocked(s);
+        }
+        ioExec.execute(() -> {
+            if (s.perfMode) revertPolicies(s.pkg);
+            if (forceStop) {
+                for (String p : toStop) {
+                    if (!PROTECTED_PKGS.contains(p)) {
+                        execQuiet(new String[]{"/system/bin/am", "force-stop", "--user", "0", p});
+                    }
+                }
+            }
+        });
+    }
+
+    private void acquireWakeLockLocked() {
+        releaseWakeLockLocked();
+        try {
+            PowerManager pm = shellCtx != null ? (PowerManager) shellCtx.getSystemService(Context.POWER_SERVICE) : null;
+            if (pm != null) {
+                daemonWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AuroraKeep::Daemon");
+                daemonWakeLock.setReferenceCounted(false);
+                daemonWakeLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseWakeLockLocked() {
+        if (daemonWakeLock != null) {
+            try { if (daemonWakeLock.isHeld()) daemonWakeLock.release(); } catch (Throwable ignored) {}
+            daemonWakeLock = null;
+        }
+    }
+
+    private void launchApp(int displayId, String pkg, String act) {
+        if (pkg == null || act == null) return;
+        boolean moved = false;
+        try {
+            Object atm = getSystemInterface("activity_task", "android.app.IActivityTaskManager$Stub");
+            if (atm != null) {
+                List<?> infos = (List<?>) atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, 0);
+                if (infos != null) {
+                    Method move = atm.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
+                    Method remove = atm.getClass().getMethod("removeTask", int.class);
+                    for (Object info : infos) {
+                        ComponentName top = null, base = null;
+                        try { top = (ComponentName) info.getClass().getField("topActivity").get(info); } catch (Throwable ignored) {}
+                        try { base = (ComponentName) info.getClass().getField("baseActivity").get(info); } catch (Throwable ignored) {}
+                        boolean match = (top != null && pkg.equals(top.getPackageName()))
+                                || (base != null && pkg.equals(base.getPackageName()));
+                        if (!match) continue;
+                        int taskId = info.getClass().getField("taskId").getInt(info);
+                        boolean running = false;
+                        try { running = info.getClass().getField("isRunning").getBoolean(info); } catch (Throwable ignored) {}
+                        if (running && !moved) {
+                            move.invoke(atm, taskId, displayId);
+                            moved = true;
+                        } else {
+                            try { remove.invoke(atm, taskId); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (moved) return;
+
+        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED | FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        execQuiet(new String[]{
+                "/system/bin/am", "start",
+                "--user", "0",
+                "--display", String.valueOf(displayId),
+                "--windowingMode", "1",
+                "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.LAUNCHER",
+                "-f", "0x10A00000",
+                "-n", pkg + "/" + act
+        });
+    }
+
+    private void configureRotationPolicy(int displayId, boolean autoRotate) {
+        try {
+            Object iwm = getSystemInterface("window", "android.view.IWindowManager$Stub");
+            if (iwm == null) return;
+            try { iwm.getClass().getMethod("setIgnoreOrientationRequest", int.class, boolean.class).invoke(iwm, displayId, !autoRotate); }
+            catch (Throwable ignored) {}
+            try { iwm.getClass().getMethod("setFixedToUserRotation", int.class, int.class).invoke(iwm, displayId, autoRotate ? 0 : 2); }
+            catch (Throwable ignored) {}
+            if (autoRotate) {
+                try { iwm.getClass().getMethod("thawDisplayRotation", int.class, String.class).invoke(iwm, displayId, "AuroraKeep"); }
+                catch (Throwable t) {
+                    try { iwm.getClass().getMethod("thawDisplayRotation", int.class).invoke(iwm, displayId); } catch (Throwable ignored) {}
+                }
+            } else {
+                try { iwm.getClass().getMethod("freezeDisplayRotation", int.class, int.class, String.class).invoke(iwm, displayId, Surface.ROTATION_0, "AuroraKeep"); }
+                catch (Throwable t) {
+                    try { iwm.getClass().getMethod("freezeDisplayRotation", int.class, int.class).invoke(iwm, displayId, Surface.ROTATION_0); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void applyPolicies(String selfPkg, String targetPkg, boolean perfMode) {
+        for (String p : new String[]{selfPkg, targetPkg}) {
+            if (p == null || p.isEmpty()) continue;
+            execQuiet(new String[]{"/system/bin/dumpsys", "deviceidle", "whitelist", "+" + p});
+            execQuiet(new String[]{"/system/bin/cmd", "appops", "set", "--user", "0", p, "RUN_IN_BACKGROUND", "allow"});
+            execQuiet(new String[]{"/system/bin/cmd", "appops", "set", "--user", "0", p, "RUN_ANY_IN_BACKGROUND", "allow"});
+            execQuiet(new String[]{"/system/bin/am", "set-standby-bucket", "--user", "0", p, "active"});
+        }
+        if (perfMode) {
+            if (targetPkg != null && !targetPkg.isEmpty()) {
+                execQuiet(new String[]{"/system/bin/cmd", "game", "mode", "performance", targetPkg});
+            }
+            execQuiet(new String[]{"/system/bin/cmd", "power", "set-fixed-performance-mode-enabled", "true"});
+        }
+    }
+
+    private void revertPolicies(String targetPkg) {
+        execQuiet(new String[]{"/system/bin/cmd", "power", "set-fixed-performance-mode-enabled", "false"});
+        if (targetPkg != null && !targetPkg.isEmpty()) {
+            execQuiet(new String[]{"/system/bin/cmd", "game", "mode", "standard", targetPkg});
+        }
+    }
+
+    private void injectMotion(MotionEvent ev) {
+        Session s;
+        synchronized (lock) { s = active; }
+        if (s == null || !initialized || imInject == null || setDisplayIdMethod == null) return;
+        MotionEvent toSend = ev;
+        try {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                s.rotation = s.vd.getDisplay().getRotation();
+            }
+            int rot = s.rotation;
+            if (rot != Surface.ROTATION_0 && s.bufW > 0 && s.bufH > 0) {
+                toSend = rotateMotion(ev, rot, s.bufW, s.bufH);
+            }
+            toSend.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            setDisplayIdMethod.invoke(toSend, s.displayId);
+            imInject.invoke(imGlobal, toSend, 0);
+        } catch (Throwable ignored) {
+        } finally {
+            if (toSend != ev) toSend.recycle();
+        }
+    }
+
+    private void injectKey(int keyCode) {
+        Session s;
+        synchronized (lock) { s = active; }
+        if (s == null || !initialized || imInject == null || setDisplayIdMethod == null) return;
+        try {
+            long t = SystemClock.uptimeMillis();
+            KeyEvent down = new KeyEvent(t, t, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
+            setDisplayIdMethod.invoke(down, s.displayId);
+            imInject.invoke(imGlobal, down, 0);
+            KeyEvent up = new KeyEvent(t, t + 24, KeyEvent.ACTION_UP, keyCode, 0, 0, -1, 0, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
+            setDisplayIdMethod.invoke(up, s.displayId);
+            imInject.invoke(imGlobal, up, 0);
+        } catch (Throwable ignored) {}
+    }
+
+    private int queryLiveTask(int displayId) {
+        try {
+            Object atm = getSystemInterface("activity_task", "android.app.IActivityTaskManager$Stub");
+            if (atm == null) return -1;
+            List<?> infos = (List<?>) atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, displayId);
+            if (infos == null) return -1;
+            for (Object info : infos) {
+                try { if (!info.getClass().getField("isRunning").getBoolean(info)) continue; }
+                catch (NoSuchFieldException ignored) {}
+                try { if (info.getClass().getField("topActivity").get(info) != null) return 1; }
+                catch (NoSuchFieldException ignored) { return 1; }
+            }
+            return 0;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private int queryDesiredOrientation(Session s) {
+        try {
+            int rot = s.vd.getDisplay().getRotation();
+            if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+                return (s.bufW <= s.bufH) ? 2 : 1;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object atm = getSystemInterface("activity_task", "android.app.IActivityTaskManager$Stub");
+            if (atm == null) return 0;
+            List<?> infos = (List<?>) atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, s.displayId);
+            if (infos == null) return 0;
+            for (Object info : infos) {
+                try { if (!info.getClass().getField("isRunning").getBoolean(info)) continue; }
+                catch (NoSuchFieldException ignored) {}
+                ActivityInfo ai = (ActivityInfo) info.getClass().getField("topActivityInfo").get(info);
+                if (ai == null) continue;
+                switch (ai.screenOrientation) {
+                    case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                    case ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+                    case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                    case ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE:
+                        return 2;
+                    case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:
+                    case ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT:
+                    case ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT:
+                    case ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT:
+                        return 1;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private void removeTasksOnDisplay(int displayId, Set<String> outPkgs) {
+        try {
+            Object atm = getSystemInterface("activity_task", "android.app.IActivityTaskManager$Stub");
+            if (atm == null) return;
+            List<?> infos = (List<?>) atm.getClass().getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, displayId);
+            if (infos == null) return;
+            Method rm = atm.getClass().getMethod("removeTask", int.class);
+            for (Object info : infos) {
+                try {
+                    ComponentName cn = (ComponentName) info.getClass().getField("topActivity").get(info);
+                    if (cn != null && cn.getPackageName() != null) outPkgs.add(cn.getPackageName());
+                } catch (Throwable ignored) {}
+                try { rm.invoke(atm, info.getClass().getField("taskId").getInt(info)); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object getSystemInterface(String service, String stubName) throws Exception {
+        IBinder b = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, service);
+        return b == null ? null : Class.forName(stubName).getMethod("asInterface", IBinder.class).invoke(null, b);
+    }
+
+    private static MotionEvent rotateMotion(MotionEvent src, int rot, int bw, int bh) {
+        int n = src.getPointerCount();
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[n];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[n];
+        for (int i = 0; i < n; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            coords[i] = new MotionEvent.PointerCoords();
+            src.getPointerProperties(i, props[i]);
+            src.getPointerCoords(i, coords[i]);
+            float x = coords[i].x, y = coords[i].y;
+            if (rot == Surface.ROTATION_90) { coords[i].x = y; coords[i].y = bw - x; }
+            else if (rot == Surface.ROTATION_180) { coords[i].x = bw - x; coords[i].y = bh - y; }
+            else if (rot == Surface.ROTATION_270) { coords[i].x = bh - y; coords[i].y = x; }
+        }
+        return MotionEvent.obtain(src.getDownTime(), src.getEventTime(), src.getAction(),
+                n, props, coords, src.getMetaState(), src.getButtonState(),
+                1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
+    private static void execQuiet(String[] cmd) {
+        try { Runtime.getRuntime().exec(cmd).waitFor(); } catch (Throwable ignored) {}
+    }
+
+    private static int clamp(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
+    private static float clampF(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
+    private static int evenClamp(int v, int lo, int hi) { return clamp(v, lo, hi) & ~1; }
+}
