@@ -112,7 +112,8 @@ public final class KeepProtocol {
         public int startSession(String selfPkg, String targetPkg, String activity,
                                 int shortPx, int longPx, int dpi, boolean initialLandscape,
                                 int activeFps, int afkFps, boolean perfMode, boolean autoRotate,
-                                float tapX, float tapY, int tapIntervalSec, Surface surface) {
+                                float tapX, float tapY, int tapIntervalSec, Surface surface,
+                                boolean isolateDisplay) {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
             try {
@@ -137,6 +138,7 @@ public final class KeepProtocol {
                 } else {
                     data.writeInt(0);
                 }
+                data.writeInt(isolateDisplay ? 1 : 0);
                 remote.transact(TX_START_SESSION, data, reply, 0);
                 reply.readException();
                 return reply.readInt();

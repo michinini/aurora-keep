@@ -181,7 +181,7 @@ public final class KeepService extends Service {
                 .daemon(true)
                 .processNameSuffix("keepd")
                 .debuggable(false)
-                .version(5);
+                .version(6);
         createChannel();
         island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
             @Override public void onOpenSession() { launchViewer(); }
@@ -327,6 +327,10 @@ public final class KeepService extends Service {
         });
     }
 
+    public int[] getPlannedDisplaySize() {
+        return computeScaledDisplay();
+    }
+
     private int[] computeScaledDisplay() {
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         DisplayMetrics dm = new DisplayMetrics();
@@ -380,7 +384,7 @@ public final class KeepService extends Service {
                 prefs.getActiveFps(), prefs.getAfkFps(),
                 prefs.isPerfMode(), prefs.isAutoRotate(),
                 prefs.getTapNormX(), prefs.getTapNormY(), prefs.getTapIntervalSec(),
-                initialSurface);
+                initialSurface, prefs.isIsolateDisplay());
         if (did <= 0) {
             failLaunch("Could not start virtual display. Check Shizuku.");
             return;
@@ -443,7 +447,7 @@ public final class KeepService extends Service {
         curtainPending = false;
         main.post(this::syncDynamicIsland);
         KeepProtocol.Client ag = agent;
-        if (snap != null && ag != null && ag.isAlive()) {
+        if (snap != null && ag != null && ag.isAlive() && surface != lastPushedSurface) {
             ag.setSurface(surface, prefs.getActiveFps(), false);
             lastPushedSurface = surface;
             pullSnapshotNow();
@@ -476,6 +480,7 @@ public final class KeepService extends Service {
             curtainPending = false;
             KeepProtocol.Client ag = agent;
             if (snap != null && ag != null && ag.isAlive()) {
+                if (surface == lastPushedSurface) return true;
                 ag.setSurface(surface, prefs.getActiveFps(), false);
                 lastPushedSurface = surface;
                 pullSnapshotNow();

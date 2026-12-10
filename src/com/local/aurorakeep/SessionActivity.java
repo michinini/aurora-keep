@@ -316,14 +316,21 @@ public final class SessionActivity extends Activity {
                 releaseLocalSurface();
                 activeSt = st;
                 KeepProtocol.Snapshot sn = KeepService.getSnapshot();
+                KeepService svc = KeepService.get();
                 if (sn != null && sn.vdW > 0 && sn.vdH > 0) {
                     st.setDefaultBufferSize(sn.vdW, sn.vdH);
                     appliedBufW = sn.vdW;
                     appliedBufH = sn.vdH;
+                } else if (svc != null) {
+                    int[] planned = svc.getPlannedDisplaySize();
+                    if (planned != null && planned.length >= 2 && planned[0] > 0 && planned[1] > 0) {
+                        st.setDefaultBufferSize(planned[0], planned[1]);
+                        appliedBufW = planned[0];
+                        appliedBufH = planned[1];
+                    }
                 }
                 localSurface = new Surface(st);
                 resetFpsCounter();
-                KeepService svc = KeepService.get();
                 if (svc != null) {
                     boolean needCurtain = svc.isCurtainPending() || svc.evaluateResumeCurtain();
                     if (needCurtain) {

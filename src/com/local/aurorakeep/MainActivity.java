@@ -159,6 +159,7 @@ public final class MainActivity extends Activity {
     private TextView sc45, sc60, sc75, sc100;
     private TextView fps30, fps60, fpsAuto;
     private TextView afk5, afk10, afk15, afk30;
+    private UiKit.ToggleSwitch isolateSwitch;
     private UiKit.ToggleSwitch autoRotSwitch;
     private UiKit.ToggleSwitch perfSwitch;
     private UiKit.ToggleSwitch fpsSwitch;
@@ -1213,6 +1214,15 @@ public final class MainActivity extends Activity {
 
         dispGroup.addView(fullDivider());
 
+        isolateSwitch = new UiKit.ToggleSwitch(this);
+        dispGroup.addView(toggleRow("Isolate display", "Experimental screen-off mode", isolateSwitch, () -> {
+            boolean next = !prefs.isIsolateDisplay();
+            prefs.setIsolateDisplay(next);
+            isolateSwitch.setChecked(next, true);
+        }));
+
+        dispGroup.addView(fullDivider());
+
         LinearLayout grpRow = hRow();
         grpRow.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 11.5f), UiKit.dp(this, 16), UiKit.dp(this, 11.5f));
         grpRow.addView(text("Display group", 14.2f, UiKit.TEXT, TF_REG), weight1());
@@ -1434,6 +1444,7 @@ public final class MainActivity extends Activity {
 
     private void refreshUi(boolean animate) {
         updateSegments();
+        if (isolateSwitch != null) isolateSwitch.setChecked(prefs.isIsolateDisplay(), animate);
         autoRotSwitch.setChecked(prefs.isAutoRotate(), animate);
         perfSwitch.setChecked(prefs.isPerfMode(), animate);
         fpsSwitch.setChecked(prefs.isShowFps(), animate);
@@ -1488,9 +1499,12 @@ public final class MainActivity extends Activity {
             } else if (sn.isAlwaysUnlocked()) {
                 setDot(displayGroupDot, UiKit.WARN);
                 displayGroupSub.setText("Shared · Unlocked");
-            } else {
+            } else if (prefs.isIsolateDisplay()) {
                 setDot(displayGroupDot, UiKit.WARN);
                 displayGroupSub.setText("Shared (#" + sn.displayId + ")");
+            } else {
+                setDot(displayGroupDot, UiKit.OK);
+                displayGroupSub.setText("Default (#" + sn.displayId + ")");
             }
         }
         List<String> saved = validLibraryApps();

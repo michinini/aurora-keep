@@ -46,8 +46,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class KeepUserService extends Binder {
     // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL | TRUSTED
     private static final int VD_FLAGS_BASE = 1 | 8 | 64 | 256 | 1024;
-    // ALWAYS_UNLOCKED depends on OWN_DISPLAY_GROUP in AOSP to decouple the display from DisplayGroup 0 sleep/keyguard.
-    private static final int[] VD_FLAG_CANDIDATES = {
+    // Default safe flag set (matches Aurora Float): stays in DisplayGroup 0 so games always boot awake and focused.
+    private static final int[] VD_FLAG_CANDIDATES_DEFAULT = {
+            VD_FLAGS_BASE
+    };
+    // Opt-in isolated display group for screen-off testing; some ROMs leave isolated groups asleep or black on games.
+    private static final int[] VD_FLAG_CANDIDATES_ISOLATED = {
             VD_FLAGS_BASE | KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP | KeepProtocol.VD_FLAG_ALWAYS_UNLOCKED,
             VD_FLAGS_BASE | KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP,
             VD_FLAGS_BASE | KeepProtocol.VD_FLAG_ALWAYS_UNLOCKED,
@@ -334,8 +338,9 @@ public final class KeepUserService extends Binder {
                     float tapY = data.readFloat();
                     int tapSec = data.readInt();
                     Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
+                    boolean isolateDisplay = data.dataAvail() >= 4 && data.readInt() != 0;
                     int did = startSession(selfPkg, targetPkg, activity, shortPx, longPx, dpi,
-                            initLand, activeFps, afkFps, perfMode, autoRot, tapX, tapY, tapSec, s);
+                            initLand, activeFps, afkFps, perfMode, autoRot, tapX, tapY, tapSec, s, isolateDisplay);
                     reply.writeNoException();
                     reply.writeInt(did);
                     return true;
@@ -478,7 +483,8 @@ public final class KeepUserService extends Binder {
     private int startSession(String selfPkg, String targetPkg, String act,
                              int shortPx, int longPx, int dpi, boolean initLand,
                              int activeFps, int afkFps, boolean perfMode, boolean autoRot,
-                             float tapX, float tapY, int tapSec, Surface initialSurface) {
+                             float tapX, float tapY, int tapSec, Surface initialSurface,
+                             boolean isolateDisplay) {
         ensureInit();
         if (!initialized || dmgCreate == null) {
             if (initialSurface != null) try { initialSurface.release(); } catch (Throwable ignored) {}
@@ -496,7 +502,10 @@ public final class KeepUserService extends Binder {
         Surface attachSurface = (initialSurface != null && initialSurface.isValid()) ? initialSurface : null;
         if (attachSurface == null) {
             try {
-                bootReader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2);
+                // Aspect-matched bootstrap buffer prevents GPU swapchain glitches while waiting for the viewer Surface.
+                int bw = evenClamp(w / 2, 180, 540);
+                int bh = evenClamp(h / 2, 180, 540);
+                bootReader = ImageReader.newInstance(bw, bh, PixelFormat.RGBA_8888, 2);
                 bootReader.setOnImageAvailableListener(r -> {
                     Image img = null;
                     try {
@@ -513,11 +522,12 @@ public final class KeepUserService extends Binder {
 
         VirtualDisplay vd = null;
         int acceptedFlags = 0;
+        int[] candidates = isolateDisplay ? VD_FLAG_CANDIDATES_ISOLATED : VD_FLAG_CANDIDATES_DEFAULT;
         try {
             Class<?> bCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
             Constructor<?> ctor = bCls.getConstructor(String.class, int.class, int.class, int.class);
             String label = "AuroraKeep_" + (targetPkg != null ? targetPkg : "session");
-            for (int fl : VD_FLAG_CANDIDATES) {
+            for (int fl : candidates) {
                 try {
                     Object b = ctor.newInstance(label, w, h, dpi);
                     bCls.getMethod("setFlags", int.class).invoke(b, fl);
@@ -547,7 +557,9 @@ public final class KeepUserService extends Binder {
 
         Display createdDisplay = vd.getDisplay();
         int did = createdDisplay.getDisplayId();
-        boolean isolated = resolveIsolatedGroup(createdDisplay, acceptedFlags);
+        int groupState = resolveDisplayGroupState(createdDisplay, acceptedFlags);
+        boolean isolated = (groupState == 1);
+        final boolean wakeBeforeLaunch = (groupState != 0);
         int effectiveFlags = isolated ? acceptedFlags : (acceptedFlags & ~KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP);
         Session s = new Session(did, vd, effectiveFlags, isolated, targetPkg != null ? targetPkg : "", act != null ? act : "",
                 shortPx, longPx, dpi, initLand, activeFps, afkFps, perfMode, autoRot,
@@ -562,8 +574,11 @@ public final class KeepUserService extends Binder {
             startWatchdogLocked();
         }
         configureRotationPolicy(did, autoRot);
-        // Launch immediately without waiting behind shell policy commands (saves several seconds of black screen).
-        ioExec.execute(() -> launchApp(did, targetPkg, act));
+        // Launch immediately without waiting behind shell policy commands; wake isolated display groups first.
+        ioExec.execute(() -> {
+            if (wakeBeforeLaunch) wakeIsolatedDisplay(did);
+            launchApp(did, targetPkg, act);
+        });
         policyExec.execute(() -> applyPolicies(selfPkg, targetPkg, perfMode));
         return did;
     }
@@ -810,25 +825,26 @@ public final class KeepUserService extends Binder {
         }
     }
 
-    private boolean resolveIsolatedGroup(Display d, int acceptedFlags) {
-        if ((acceptedFlags & KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP) == 0 || d == null) return false;
+    /** Returns 1 if confirmed displayGroupId > 0, 0 if shared default group, or -1 if OWN_DISPLAY_GROUP was accepted but unreadable. */
+    private int resolveDisplayGroupState(Display d, int acceptedFlags) {
+        if ((acceptedFlags & KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP) == 0 || d == null) return 0;
         try {
             Class<?> diCls = Class.forName("android.view.DisplayInfo");
             Object di = diCls.getConstructor().newInstance();
             Object ok = Display.class.getMethod("getDisplayInfo", diCls).invoke(d, di);
             if (Boolean.TRUE.equals(ok)) {
-                return diCls.getField("displayGroupId").getInt(di) > 0;
+                return diCls.getField("displayGroupId").getInt(di) > 0 ? 1 : 0;
             }
         } catch (Throwable ignored) {}
         try {
             if (dmGlobal != null) {
                 Object di = dmGlobal.getClass().getMethod("getDisplayInfo", int.class).invoke(dmGlobal, d.getDisplayId());
                 if (di != null) {
-                    return di.getClass().getField("displayGroupId").getInt(di) > 0;
+                    return di.getClass().getField("displayGroupId").getInt(di) > 0 ? 1 : 0;
                 }
             }
         } catch (Throwable ignored) {}
-        return false;
+        return -1;
     }
 
     private void maybeWakeIsolatedDisplay(Session s) {
@@ -900,7 +916,17 @@ public final class KeepUserService extends Binder {
 
     private void launchApp(int displayId, String pkg, String act) {
         if (pkg == null || pkg.isEmpty() || act == null || act.isEmpty()) return;
-        if (moveRunningTaskFromDefault(displayId, pkg)) return;
+        if (moveRunningTaskFromDefault(displayId, pkg)) {
+            // Ensure a task migrated from display 0 resumes and draws immediately on the virtual display.
+            execQuiet(new String[]{
+                    "/system/bin/am", "start",
+                    "--user", "0",
+                    "--display", String.valueOf(displayId),
+                    "-f", "0x10020000",
+                    "-n", pkg + "/" + act
+            });
+            return;
+        }
 
         // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED | FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS | FLAG_ACTIVITY_NO_ANIMATION
         execQuiet(new String[]{
