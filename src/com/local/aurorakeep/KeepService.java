@@ -183,6 +183,7 @@ public final class KeepService extends Service {
                 .debuggable(false)
                 .version(6);
         createChannel();
+        UpdateCheckJob.schedule(this);
         island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
             @Override public void onOpenSession() { launchViewer(); }
             @Override public void onStopSession() { stopSessionExplicit(true); }
