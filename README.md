@@ -88,6 +88,7 @@ Reuse the same keystore across releases so Android allows in-place updates from 
 
 - Tested primarily on a Redmi 14C (MediaTek MT6769, HyperOS 3 / Android 16). Aggressive OEM battery savers may still throttle GPU or network activity after extended screen-off periods, and Android's low-memory killer can terminate apps when physical RAM runs out.
 - Locking the phone / turning the display off normally keeps the session alive; powering the phone off completely or restarting ends the session and stops Shizuku (which has to be started again after reboot, since no root is used).
+- Swiping away Aurora Keep's own card in Recents leaves the Shizuku daemon running, but OEM global **Clear all (`×`)** RAM-cleaner buttons (such as on HyperOS/MIUI without Recents app-lock or root) run at system level and may still terminate the game's process directly or pause Shizuku until battery restrictions are disabled for both apps.
 - Aurora Keep runs everything directly on your phone rather than on a cloud server, so keep the device online (Wi-Fi or mobile data allowed in sleep mode) if the app or game stays connected to a server.
 - Because this launches the real installed package rather than a cloned container, only one instance runs at a time.
 - If a game detects secondary virtual displays, debugging tools, or restricts automated tapping in its terms of service, keep **Auto-tap** off or avoid using it in competitive modes.

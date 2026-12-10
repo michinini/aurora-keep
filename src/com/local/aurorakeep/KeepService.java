@@ -79,6 +79,7 @@ public final class KeepService extends Service {
     private volatile boolean curtainPending = false;
     private volatile long lastOrientFlipMs = 0L;
     private Surface waitingSurface;
+    private Surface lastPushedSurface;
     private DynamicIslandController island;
 
     private final ServiceConnection conn = new ServiceConnection() {
@@ -96,7 +97,7 @@ public final class KeepService extends Service {
             String toStart = pendingPkg;
             pendingPkg = null;
             if (toStart != null) {
-                startPackageInternal(toStart);
+                runOnSync(() -> startPackageInternal(toStart));
                 return;
             }
             pullSnapshotNow();
@@ -180,7 +181,7 @@ public final class KeepService extends Service {
                 .daemon(true)
                 .processNameSuffix("keepd")
                 .debuggable(false)
-                .version(3);
+                .version(4);
         createChannel();
         island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
             @Override public void onOpenSession() { launchViewer(); }
@@ -244,8 +245,11 @@ public final class KeepService extends Service {
                 notifyState();
                 if (openViewer) launchViewer();
                 if (agent != null && agent.isAlive()) {
-                    pendingPkg = null;
-                    startPackageInternal(pkg);
+                    final String launchPkg = pkg;
+                    runOnSync(() -> {
+                        pendingPkg = null;
+                        startPackageInternal(launchPkg);
+                    });
                 } else {
                     ensureAgentBound();
                     verifyShizukuReady();
@@ -311,14 +315,16 @@ public final class KeepService extends Service {
     }
 
     private void failLaunch(String msg) {
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-        pendingPkg = null;
-        if (snap == null) {
-            activeLabel = null;
-            stopForegroundSafely();
-            stopSelf();
-        }
-        notifyState();
+        main.post(() -> {
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            pendingPkg = null;
+            if (snap == null) {
+                activeLabel = null;
+                stopForegroundSafely();
+                stopSelf();
+            }
+            notifyState();
+        });
     }
 
     private int[] computeScaledDisplay() {
@@ -363,15 +369,18 @@ public final class KeepService extends Service {
         } catch (Throwable ignored) {}
 
         int[] m = computeScaledDisplay();
-        Surface s = (viewerAttached && waitingSurface != null && waitingSurface.isValid() && !curtainPending)
-                ? waitingSurface : null;
+        final Surface initialSurface;
+        synchronized (this) {
+            initialSurface = (viewerAttached && waitingSurface != null && waitingSurface.isValid() && !curtainPending)
+                    ? waitingSurface : null;
+        }
         int did = ag.startSession(
                 getPackageName(), pkg, launch.getComponent().getClassName(),
                 m[0], m[1], m[2], initLand,
                 prefs.getActiveFps(), prefs.getAfkFps(),
                 prefs.isPerfMode(), prefs.isAutoRotate(),
                 prefs.getTapNormX(), prefs.getTapNormY(), prefs.getTapIntervalSec(),
-                s);
+                initialSurface);
         if (did <= 0) {
             failLaunch("Could not start virtual display. Check Shizuku.");
             return;
@@ -379,8 +388,17 @@ public final class KeepService extends Service {
         activeLabel = resolveLabel(pkg);
         curtainPending = false;
         lastOrientFlipMs = SystemClock.elapsedRealtime();
+        synchronized (this) {
+            lastPushedSurface = initialSurface;
+            if (viewerAttached && waitingSurface != null && waitingSurface.isValid()
+                    && waitingSurface != lastPushedSurface) {
+                ag.setSurface(waitingSurface, prefs.getActiveFps(), false);
+                lastPushedSurface = waitingSurface;
+            }
+        }
         acquireWakeLocks();
-        pullSnapshotNow();
+        // Pull first snapshot synchronously on the worker thread so the viewer gets dimensions with zero wait.
+        pollDaemonOnce();
     }
 
     public boolean evaluateResumeCurtain() {
@@ -427,6 +445,7 @@ public final class KeepService extends Service {
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
             ag.setSurface(surface, prefs.getActiveFps(), false);
+            lastPushedSurface = surface;
             pullSnapshotNow();
         }
     }
@@ -436,6 +455,7 @@ public final class KeepService extends Service {
         surfaceOwner = OWNER_NONE;
         viewerAttached = false;
         waitingSurface = null;
+        lastPushedSurface = null;
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
             ag.setSurface(null, prefs.getAfkFps(), markLeftNow);
@@ -445,20 +465,24 @@ public final class KeepService extends Service {
         main.post(this::syncDynamicIsland);
     }
 
-    public synchronized void attachViewerSurface(Surface surface, boolean allowImmediate) {
+    /** Returns true only when the surface was pushed to an active daemon session. */
+    public synchronized boolean attachViewerSurface(Surface surface, boolean allowImmediate) {
         surfaceOwner = OWNER_FULLSCREEN;
         waitingSurface = surface;
         viewerAttached = (surface != null && surface.isValid());
         main.post(this::syncDynamicIsland);
-        if (!viewerAttached) return;
+        if (!viewerAttached) return false;
         if (allowImmediate) {
             curtainPending = false;
             KeepProtocol.Client ag = agent;
             if (snap != null && ag != null && ag.isAlive()) {
                 ag.setSurface(surface, prefs.getActiveFps(), false);
+                lastPushedSurface = surface;
                 pullSnapshotNow();
+                return true;
             }
         }
+        return false;
     }
 
     public synchronized void revealFromCurtain(Surface surface) {
@@ -470,6 +494,7 @@ public final class KeepService extends Service {
             KeepProtocol.Client ag = agent;
             if (snap != null && ag != null && ag.isAlive()) {
                 ag.setSurface(surface, prefs.getActiveFps(), false);
+                lastPushedSurface = surface;
             }
         }
         pullSnapshotNow();
@@ -481,6 +506,7 @@ public final class KeepService extends Service {
         }
         viewerAttached = false;
         waitingSurface = null;
+        lastPushedSurface = null;
         curtainPending = false;
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
@@ -494,6 +520,7 @@ public final class KeepService extends Service {
         surfaceOwner = OWNER_NONE;
         viewerAttached = false;
         waitingSurface = null;
+        lastPushedSurface = null;
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
             ag.setSurface(null, prefs.getAfkFps(), true);
@@ -507,6 +534,7 @@ public final class KeepService extends Service {
         surfaceOwner = OWNER_NONE;
         viewerAttached = false;
         waitingSurface = null;
+        lastPushedSurface = null;
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
             ag.setSurface(null, prefs.getAfkFps(), true);
@@ -573,6 +601,7 @@ public final class KeepService extends Service {
         viewerAttached = false;
         curtainPending = false;
         waitingSurface = null;
+        lastPushedSurface = null;
         releaseWakeLocks();
         main.post(this::syncDynamicIsland);
     }
@@ -595,11 +624,15 @@ public final class KeepService extends Service {
         }
     }
 
-    private void pullSnapshotNow() {
+    private void runOnSync(Runnable task) {
         ScheduledExecutorService exec = syncExec;
         if (exec != null && !exec.isShutdown()) {
-            exec.execute(this::pollDaemonOnce);
+            exec.execute(task);
         }
+    }
+
+    private void pullSnapshotNow() {
+        runOnSync(this::pollDaemonOnce);
     }
 
     private void pollDaemonOnce() {
@@ -619,6 +652,13 @@ public final class KeepService extends Service {
                 return;
             }
             snap = next;
+            synchronized (this) {
+                if (viewerAttached && !curtainPending && waitingSurface != null
+                        && waitingSurface.isValid() && waitingSurface != lastPushedSurface) {
+                    ag.setSurface(waitingSurface, prefs.getActiveFps(), false);
+                    lastPushedSurface = waitingSurface;
+                }
+            }
             if (activeLabel == null || prev == null || !next.pkg.equals(prev.pkg)) {
                 activeLabel = resolveLabel(next.pkg);
             }

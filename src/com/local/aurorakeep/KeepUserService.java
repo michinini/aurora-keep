@@ -59,6 +59,7 @@ public final class KeepUserService extends Binder {
         final int displayId;
         final VirtualDisplay vd;
         final String pkg;
+        final String act;
         final int baseShortPx;
         final int baseLongPx;
         final int baseDpi;
@@ -87,16 +88,18 @@ public final class KeepUserService extends Binder {
 
         boolean everSawTask;
         int emptyPolls;
+        long lastRecoverAtMs;
         final AtomicInteger parkedFrames = new AtomicInteger(0);
         long parkedWindowStartMs = SystemClock.elapsedRealtime();
         int lastParkedFps = 0;
 
-        Session(int displayId, VirtualDisplay vd, String pkg, int shortPx, int longPx, int dpi,
+        Session(int displayId, VirtualDisplay vd, String pkg, String act, int shortPx, int longPx, int dpi,
                 boolean landscape, int activeFps, int afkFps, boolean perfMode, boolean autoRotate,
                 float tapX, float tapY, int tapIntervalSec, Surface clientSurface) {
             this.displayId = displayId;
             this.vd = vd;
             this.pkg = pkg;
+            this.act = act;
             this.baseShortPx = shortPx;
             this.baseLongPx = longPx;
             this.baseDpi = dpi;
@@ -119,6 +122,7 @@ public final class KeepUserService extends Binder {
 
     private final Object lock = new Object();
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor(r -> daemonThread(r, "keepd-io"));
+    private final ExecutorService policyExec = Executors.newSingleThreadExecutor(r -> daemonThread(r, "keepd-policy"));
     private final ScheduledExecutorService tapExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-tap"));
     private final ScheduledExecutorService watchExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-watch"));
 
@@ -446,7 +450,8 @@ public final class KeepUserService extends Binder {
 
         int w = initLand ? longPx : shortPx;
         int h = initLand ? shortPx : longPx;
-        int fps = (initialSurface != null && initialSurface.isValid()) ? activeFps : afkFps;
+        // Always boot the virtual display at the active refresh target so initial app startup is not choked to AFK FPS.
+        int fps = activeFps;
 
         ImageReader bootReader = null;
         final AtomicInteger bootCounter = new AtomicInteger(0);
@@ -499,7 +504,7 @@ public final class KeepUserService extends Binder {
         }
 
         int did = vd.getDisplay().getDisplayId();
-        Session s = new Session(did, vd, targetPkg != null ? targetPkg : "",
+        Session s = new Session(did, vd, targetPkg != null ? targetPkg : "", act != null ? act : "",
                 shortPx, longPx, dpi, initLand, activeFps, afkFps, perfMode, autoRot,
                 tapX, tapY, tapSec, bootReader == null ? attachSurface : null);
         if (bootReader != null) {
@@ -512,10 +517,9 @@ public final class KeepUserService extends Binder {
             startWatchdogLocked();
         }
         configureRotationPolicy(did, autoRot);
-        ioExec.execute(() -> {
-            applyPolicies(selfPkg, targetPkg, perfMode);
-            launchApp(did, targetPkg, act);
-        });
+        // Launch immediately without waiting behind shell policy commands (saves several seconds of black screen).
+        ioExec.execute(() -> launchApp(did, targetPkg, act));
+        policyExec.execute(() -> applyPolicies(selfPkg, targetPkg, perfMode));
         return did;
     }
 
@@ -614,8 +618,21 @@ public final class KeepUserService extends Binder {
                     s.emptyPolls = 0;
                 } else if (live == 0) {
                     s.emptyPolls++;
-                    long age = SystemClock.elapsedRealtime() - s.startedAtMs;
-                    if ((s.everSawTask && s.emptyPolls >= 3) || (!s.everSawTask && age >= 14_000L && s.emptyPolls >= 3)) {
+                    long now = SystemClock.elapsedRealtime();
+                    long age = now - s.startedAtMs;
+                    if (s.everSawTask && !s.pkg.isEmpty() && (now - s.lastRecoverAtMs) >= 4500L) {
+                        if (moveRunningTaskFromDefault(s.displayId, s.pkg)) {
+                            s.lastRecoverAtMs = now;
+                            s.emptyPolls = 0;
+                            return;
+                        }
+                        if (s.emptyPolls >= 2 && isProcessAlive(s.pkg)) {
+                            s.lastRecoverAtMs = now;
+                            ioExec.execute(() -> launchApp(s.displayId, s.pkg, s.act));
+                            return;
+                        }
+                    }
+                    if ((s.everSawTask && s.emptyPolls >= 7) || (!s.everSawTask && age >= 25_000L && s.emptyPolls >= 4)) {
                         stopActiveSession(false);
                     }
                 }
@@ -654,7 +671,7 @@ public final class KeepUserService extends Binder {
             }
             releaseParkingLocked(s);
         }
-        ioExec.execute(() -> {
+        policyExec.execute(() -> {
             if (s.perfMode) revertPolicies(s.pkg);
             if (forceStop) {
                 for (String p : toStop) {
@@ -685,8 +702,8 @@ public final class KeepUserService extends Binder {
         }
     }
 
-    private void launchApp(int displayId, String pkg, String act) {
-        if (pkg == null || act == null) return;
+    private boolean moveRunningTaskFromDefault(int displayId, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
         boolean moved = false;
         try {
             Object atm = getSystemInterface("activity_task", "android.app.IActivityTaskManager$Stub");
@@ -715,9 +732,14 @@ public final class KeepUserService extends Binder {
                 }
             }
         } catch (Throwable ignored) {}
-        if (moved) return;
+        return moved;
+    }
 
-        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED | FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+    private void launchApp(int displayId, String pkg, String act) {
+        if (pkg == null || pkg.isEmpty() || act == null || act.isEmpty()) return;
+        if (moveRunningTaskFromDefault(displayId, pkg)) return;
+
+        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED | FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS | FLAG_ACTIVITY_NO_ANIMATION
         execQuiet(new String[]{
                 "/system/bin/am", "start",
                 "--user", "0",
@@ -725,9 +747,36 @@ public final class KeepUserService extends Binder {
                 "--windowingMode", "1",
                 "-a", "android.intent.action.MAIN",
                 "-c", "android.intent.category.LAUNCHER",
-                "-f", "0x10A00000",
+                "-f", "0x10A10000",
                 "-n", pkg + "/" + act
         });
+    }
+
+    private static boolean isProcessAlive(String pkg) {
+        if (!isSafePkg(pkg)) return false;
+        Process proc = null;
+        try {
+            proc = Runtime.getRuntime().exec(new String[]{"/system/bin/pidof", pkg});
+            byte[] buf = new byte[32];
+            int n = proc.getInputStream().read(buf);
+            proc.waitFor();
+            return n > 0 && new String(buf, 0, n).trim().length() > 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (proc != null) try { proc.destroy(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static boolean isSafePkg(String p) {
+        if (p == null || p.isEmpty() || p.length() > 160) return false;
+        for (int i = 0; i < p.length(); i++) {
+            char c = p.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
     }
 
     private void configureRotationPolicy(int displayId, boolean autoRotate) {
@@ -753,18 +802,22 @@ public final class KeepUserService extends Binder {
     }
 
     private void applyPolicies(String selfPkg, String targetPkg, boolean perfMode) {
-        for (String p : new String[]{selfPkg, targetPkg}) {
-            if (p == null || p.isEmpty()) continue;
-            execQuiet(new String[]{"/system/bin/dumpsys", "deviceidle", "whitelist", "+" + p});
-            execQuiet(new String[]{"/system/bin/cmd", "appops", "set", "--user", "0", p, "RUN_IN_BACKGROUND", "allow"});
-            execQuiet(new String[]{"/system/bin/cmd", "appops", "set", "--user", "0", p, "RUN_ANY_IN_BACKGROUND", "allow"});
-            execQuiet(new String[]{"/system/bin/am", "set-standby-bucket", "--user", "0", p, "active"});
+        StringBuilder sb = new StringBuilder();
+        for (String p : new String[]{selfPkg, targetPkg, "moe.shizuku.privileged.api"}) {
+            if (!isSafePkg(p)) continue;
+            sb.append("dumpsys deviceidle whitelist +").append(p).append(" >/dev/null 2>&1; ");
+            sb.append("cmd appops set --user 0 ").append(p).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ");
+            sb.append("cmd appops set --user 0 ").append(p).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ");
+            sb.append("am set-standby-bucket --user 0 ").append(p).append(" active >/dev/null 2>&1; ");
         }
         if (perfMode) {
-            if (targetPkg != null && !targetPkg.isEmpty()) {
-                execQuiet(new String[]{"/system/bin/cmd", "game", "mode", "performance", targetPkg});
+            if (isSafePkg(targetPkg)) {
+                sb.append("cmd game mode performance ").append(targetPkg).append(" >/dev/null 2>&1; ");
             }
-            execQuiet(new String[]{"/system/bin/cmd", "power", "set-fixed-performance-mode-enabled", "true"});
+            sb.append("cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1; ");
+        }
+        if (sb.length() > 0) {
+            execQuiet(new String[]{"/system/bin/sh", "-c", sb.toString()});
         }
     }
 

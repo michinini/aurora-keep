@@ -95,6 +95,7 @@ public final class SessionActivity extends Activity {
     private TextView curtainSub;
 
     private boolean surfaceSent = false;
+    private boolean firstFrameRendered = false;
     private Boolean appliedLandscape = null;
     private int appliedBufW = 0;
     private int appliedBufH = 0;
@@ -167,8 +168,7 @@ public final class SessionActivity extends Activity {
                 hideResumeCurtain(false);
                 if (hasValidSurface()) {
                     resetFpsCounter();
-                    surfaceSent = true;
-                    svc.attachViewerSurface(localSurface, true);
+                    surfaceSent = svc.attachViewerSurface(localSurface, true);
                 }
             }
         }
@@ -254,6 +254,14 @@ public final class SessionActivity extends Activity {
         frameTimesNs[frameHead] = SystemClock.elapsedRealtimeNanos();
         frameHead = (frameHead + 1) % FPS_RING;
         if (frameFilled < FPS_RING) frameFilled++;
+        if (!firstFrameRendered) {
+            firstFrameRendered = true;
+            if (bootLabel != null && bootLabel.getVisibility() == View.VISIBLE) {
+                bootLabel.animate().cancel();
+                bootLabel.animate().alpha(0f).setDuration(150)
+                        .withEndAction(() -> bootLabel.setVisibility(View.GONE)).start();
+            }
+        }
     }
 
     private int readMeasuredFps() {
@@ -324,8 +332,7 @@ public final class SessionActivity extends Activity {
                         svc.attachViewerSurface(localSurface, false);
                     } else {
                         hideResumeCurtain(false);
-                        surfaceSent = true;
-                        svc.attachViewerSurface(localSurface, true);
+                        surfaceSent = svc.attachViewerSurface(localSurface, true);
                     }
                     fitSurfaceBounds();
                     positionTapMarkers();
@@ -362,7 +369,10 @@ public final class SessionActivity extends Activity {
         sLp.gravity = Gravity.CENTER;
         root.addView(textureView, sLp);
 
-        bootLabel = makeText("Starting session...", 13.5f, UiKit.TEXT_DIM, TF_REG);
+        String startName = KeepService.getActiveLabel();
+        bootLabel = makeText(startName != null ? "Loading " + startName + "..." : "Starting...", 13f, UiKit.TEXT, TF_MED);
+        bootLabel.setBackground(UiKit.glassDock(this, 18));
+        bootLabel.setPadding(UiKit.dp(this, 18), UiKit.dp(this, 10), UiKit.dp(this, 18), UiKit.dp(this, 10));
         FrameLayout.LayoutParams blLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blLp.gravity = Gravity.CENTER;
@@ -1000,6 +1010,7 @@ public final class SessionActivity extends Activity {
         setTapEditorVisible(false);
         fpsPill.setVisibility(View.GONE);
         passiveDot.setVisibility(View.GONE);
+        if (bootLabel != null) bootLabel.setVisibility(View.GONE);
         String pkg = KeepService.getActivePackage();
         String label = KeepService.getActiveLabel();
         curtainAppName.setText(label != null ? label : "");
@@ -1044,14 +1055,23 @@ public final class SessionActivity extends Activity {
         }
         KeepProtocol.Snapshot sn = KeepService.getSnapshot();
         boolean running = sn != null;
-        bootLabel.setVisibility(running ? View.GONE : View.VISIBLE);
+        if (!firstFrameRendered && (curtain == null || curtain.getVisibility() != View.VISIBLE)) {
+            String lbl = KeepService.getActiveLabel();
+            bootLabel.setText(lbl != null ? "Loading " + lbl + "..." : "Starting...");
+            bootLabel.setAlpha(1f);
+            bootLabel.setVisibility(View.VISIBLE);
+        }
         if (!running) return;
         launchGraceUntilMs = 0L;
 
+        if ((sn.vdW != appliedBufW || sn.vdH != appliedBufH) && activeSt != null && sn.vdW > 0 && sn.vdH > 0) {
+            appliedBufW = sn.vdW;
+            appliedBufH = sn.vdH;
+            try { activeSt.setDefaultBufferSize(sn.vdW, sn.vdH); } catch (Throwable ignored) {}
+        }
         if (hasValidSurface() && !surfaceSent && !svc.isCurtainPending()) {
             resetFpsCounter();
-            surfaceSent = true;
-            svc.attachViewerSurface(localSurface, true);
+            surfaceSent = svc.attachViewerSurface(localSurface, true);
         }
         if (appliedLandscape == null || appliedLandscape != sn.landscape) {
             appliedLandscape = sn.landscape;

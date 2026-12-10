@@ -187,6 +187,19 @@ public final class MainActivity extends Activity {
         refreshUi(false);
     });
 
+    private final Shizuku.OnBinderReceivedListener shizukuBinderRx = () -> runOnUiThread(() -> {
+        syncWithDaemon();
+        refreshUi(false);
+    });
+
+    private final Shizuku.OnBinderDeadListener shizukuBinderDead = () -> runOnUiThread(() -> refreshUi(false));
+
+    private final Runnable retrySyncTask = () -> {
+        if (!KeepService.isAgentConnected() && isShizukuAlive() && hasShizukuPerm()) {
+            syncWithDaemon();
+        }
+    };
+
     private final BroadcastReceiver stateRx = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -231,6 +244,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderRx);
+        Shizuku.addBinderDeadListener(shizukuBinderDead);
         Shizuku.addRequestPermissionResultListener(shizukuPermRx);
         setContentView(buildRoot());
 
@@ -266,7 +281,11 @@ public final class MainActivity extends Activity {
         } else if (prefs.isDynamicPill() && !Settings.canDrawOverlays(this)) {
             prefs.setDynamicPill(false);
         }
-        if (!KeepService.isAgentConnected()) syncWithDaemon();
+        if (!KeepService.isAgentConnected()) {
+            syncWithDaemon();
+            main.removeCallbacks(retrySyncTask);
+            main.postDelayed(retrySyncTask, 450L);
+        }
         refreshUi(false);
         maybeAttachPreview();
         if (pendingInstallUpdate != null && getPackageManager().canRequestPackageInstalls()) {
@@ -299,6 +318,9 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         main.removeCallbacks(uiTicker);
         main.removeCallbacks(fadeHintTask);
+        main.removeCallbacks(retrySyncTask);
+        Shizuku.removeBinderReceivedListener(shizukuBinderRx);
+        Shizuku.removeBinderDeadListener(shizukuBinderDead);
         Shizuku.removeRequestPermissionResultListener(shizukuPermRx);
         try { unregisterReceiver(stateRx); } catch (Throwable ignored) {}
         try { unregisterReceiver(installStatusRx); } catch (Throwable ignored) {}
