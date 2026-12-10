@@ -4,6 +4,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
@@ -15,6 +16,8 @@ import android.os.Looper;
 import android.os.Parcel;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.os.WorkSource;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
@@ -41,9 +44,15 @@ import java.util.concurrent.atomic.AtomicInteger;
  * keeps running even if Aurora Keep is swiped out of Recents and killed.
  */
 public final class KeepUserService extends Binder {
-    // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL | TRUSTED | ALWAYS_UNLOCKED
-    private static final int VD_FLAGS_PRIMARY  = 1 | 8 | 64 | 256 | 1024 | 4096;
-    private static final int VD_FLAGS_FALLBACK = 1 | 8 | 64 | 256 | 1024;
+    // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL | TRUSTED
+    private static final int VD_FLAGS_BASE = 1 | 8 | 64 | 256 | 1024;
+    // ALWAYS_UNLOCKED depends on OWN_DISPLAY_GROUP in AOSP to decouple the display from DisplayGroup 0 sleep/keyguard.
+    private static final int[] VD_FLAG_CANDIDATES = {
+            VD_FLAGS_BASE | KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP | KeepProtocol.VD_FLAG_ALWAYS_UNLOCKED,
+            VD_FLAGS_BASE | KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP,
+            VD_FLAGS_BASE | KeepProtocol.VD_FLAG_ALWAYS_UNLOCKED,
+            VD_FLAGS_BASE
+    };
 
     private static final Set<String> PROTECTED_PKGS = new HashSet<>(Arrays.asList(
             "android",
@@ -66,7 +75,11 @@ public final class KeepUserService extends Binder {
         final int activeFps;
         final int afkFps;
         final boolean perfMode;
+        final int vdFlags;
+        final boolean isolated;
         final long startedAtMs;
+        volatile boolean displayWakeHeld;
+        volatile long lastWakeAttemptMs;
 
         Surface clientSurface;
         ImageReader parkingReader;
@@ -93,11 +106,14 @@ public final class KeepUserService extends Binder {
         long parkedWindowStartMs = SystemClock.elapsedRealtime();
         int lastParkedFps = 0;
 
-        Session(int displayId, VirtualDisplay vd, String pkg, String act, int shortPx, int longPx, int dpi,
+        Session(int displayId, VirtualDisplay vd, int vdFlags, boolean isolated, String pkg, String act,
+                int shortPx, int longPx, int dpi,
                 boolean landscape, int activeFps, int afkFps, boolean perfMode, boolean autoRotate,
                 float tapX, float tapY, int tapIntervalSec, Surface clientSurface) {
             this.displayId = displayId;
             this.vd = vd;
+            this.vdFlags = vdFlags;
+            this.isolated = isolated;
             this.pkg = pkg;
             this.act = act;
             this.baseShortPx = shortPx;
@@ -140,6 +156,9 @@ public final class KeepUserService extends Binder {
     private ScheduledFuture<?> tapFuture;
     private ScheduledFuture<?> watchFuture;
     private PowerManager.WakeLock daemonWakeLock;
+    private PowerManager.WakeLock displayWakeLock;
+    private IBinder displayWakeToken;
+    private DisplayManager.DisplayListener displayListener;
 
     private IBinder clientToken;
     private final DeathRecipient clientDeath = () -> {
@@ -197,6 +216,25 @@ public final class KeepUserService extends Binder {
             imInject = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
             setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
             initialized = dmgCreate != null;
+            if (initialized && displayListener == null && shellCtx != null) {
+                try {
+                    DisplayManager dm = (DisplayManager) shellCtx.getSystemService(Context.DISPLAY_SERVICE);
+                    if (dm != null) {
+                        displayListener = new DisplayManager.DisplayListener() {
+                            @Override public void onDisplayAdded(int displayId) {}
+                            @Override public void onDisplayRemoved(int displayId) {}
+                            @Override public void onDisplayChanged(int displayId) {
+                                Session s;
+                                synchronized (lock) { s = active; }
+                                if (s != null && s.isolated && s.displayId == displayId) {
+                                    maybeWakeIsolatedDisplay(s);
+                                }
+                            }
+                        };
+                        dm.registerDisplayListener(displayListener, ensureParkingHandler());
+                    }
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -474,11 +512,12 @@ public final class KeepUserService extends Binder {
         }
 
         VirtualDisplay vd = null;
+        int acceptedFlags = 0;
         try {
             Class<?> bCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
             Constructor<?> ctor = bCls.getConstructor(String.class, int.class, int.class, int.class);
             String label = "AuroraKeep_" + (targetPkg != null ? targetPkg : "session");
-            for (int fl : new int[]{VD_FLAGS_PRIMARY, VD_FLAGS_FALLBACK}) {
+            for (int fl : VD_FLAG_CANDIDATES) {
                 try {
                     Object b = ctor.newInstance(label, w, h, dpi);
                     bCls.getMethod("setFlags", int.class).invoke(b, fl);
@@ -492,7 +531,10 @@ public final class KeepUserService extends Binder {
                     args[0] = shellCtx;
                     args[2] = cfg;
                     vd = (VirtualDisplay) dmgCreate.invoke(dmGlobal, args);
-                    if (vd != null && vd.getDisplay() != null) break;
+                    if (vd != null && vd.getDisplay() != null) {
+                        acceptedFlags = fl;
+                        break;
+                    }
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {}
@@ -503,8 +545,11 @@ public final class KeepUserService extends Binder {
             return -1;
         }
 
-        int did = vd.getDisplay().getDisplayId();
-        Session s = new Session(did, vd, targetPkg != null ? targetPkg : "", act != null ? act : "",
+        Display createdDisplay = vd.getDisplay();
+        int did = createdDisplay.getDisplayId();
+        boolean isolated = resolveIsolatedGroup(createdDisplay, acceptedFlags);
+        int effectiveFlags = isolated ? acceptedFlags : (acceptedFlags & ~KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP);
+        Session s = new Session(did, vd, effectiveFlags, isolated, targetPkg != null ? targetPkg : "", act != null ? act : "",
                 shortPx, longPx, dpi, initLand, activeFps, afkFps, perfMode, autoRot,
                 tapX, tapY, tapSec, bootReader == null ? attachSurface : null);
         if (bootReader != null) {
@@ -513,7 +558,7 @@ public final class KeepUserService extends Binder {
         }
         synchronized (lock) {
             active = s;
-            acquireWakeLockLocked();
+            acquireWakeLockLocked(s);
             startWatchdogLocked();
         }
         configureRotationPolicy(did, autoRot);
@@ -563,6 +608,8 @@ public final class KeepUserService extends Binder {
         reply.writeLong(s.nextTapAtMs);
         reply.writeInt(parkedFps);
         reply.writeInt(desiredOrient);
+        reply.writeInt(s.vdFlags);
+        reply.writeInt(s.displayWakeHeld ? 1 : 0);
     }
 
     private void rescheduleTapLocked(Session s) {
@@ -612,6 +659,7 @@ public final class KeepUserService extends Binder {
                 Session s;
                 synchronized (lock) { s = active; }
                 if (s == null) return;
+                if (s.isolated) maybeWakeIsolatedDisplay(s);
                 int live = queryLiveTask(s.displayId);
                 if (live == 1) {
                     s.everSawTask = true;
@@ -683,7 +731,7 @@ public final class KeepUserService extends Binder {
         });
     }
 
-    private void acquireWakeLockLocked() {
+    private void acquireWakeLockLocked(Session s) {
         releaseWakeLockLocked();
         try {
             PowerManager pm = shellCtx != null ? (PowerManager) shellCtx.getSystemService(Context.POWER_SERVICE) : null;
@@ -691,8 +739,54 @@ public final class KeepUserService extends Binder {
                 daemonWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AuroraKeep::Daemon");
                 daemonWakeLock.setReferenceCounted(false);
                 daemonWakeLock.acquire();
+                if (s != null && s.isolated && s.displayId > 0) {
+                    s.displayWakeHeld = acquireDisplayWakeLockLocked(pm, s.displayId);
+                }
             }
         } catch (Throwable ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean acquireDisplayWakeLockLocked(PowerManager pm, int displayId) {
+        if (displayId <= 0) return false;
+        final int level = PowerManager.SCREEN_DIM_WAKE_LOCK;
+        try {
+            Method m = PowerManager.class.getMethod("newWakeLock", int.class, String.class, int.class);
+            PowerManager.WakeLock wl = (PowerManager.WakeLock) m.invoke(pm, level, "AuroraKeep::VDisplay", displayId);
+            if (wl != null) {
+                wl.setReferenceCounted(false);
+                wl.acquire();
+                displayWakeLock = wl;
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Object ipm = getSystemInterface("power", "android.os.IPowerManager$Stub");
+            if (ipm != null) {
+                for (Method m : ipm.getClass().getMethods()) {
+                    if (!"acquireWakeLock".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length < 7 || pts.length > 8) continue;
+                    if (pts[0] != IBinder.class || pts[1] != int.class || pts[2] != String.class
+                            || pts[3] != String.class || pts[4] != WorkSource.class
+                            || pts[5] != String.class || pts[6] != int.class) continue;
+                    if (pts.length == 8 && pts[7].isPrimitive()) continue;
+                    IBinder token = new Binder();
+                    Object[] args = new Object[pts.length];
+                    args[0] = token;
+                    args[1] = level;
+                    args[2] = "AuroraKeep::VDisplay";
+                    args[3] = "com.android.shell";
+                    args[4] = null;
+                    args[5] = null;
+                    args[6] = displayId;
+                    m.invoke(ipm, args);
+                    displayWakeToken = token;
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private void releaseWakeLockLocked() {
@@ -700,6 +794,75 @@ public final class KeepUserService extends Binder {
             try { if (daemonWakeLock.isHeld()) daemonWakeLock.release(); } catch (Throwable ignored) {}
             daemonWakeLock = null;
         }
+        if (displayWakeLock != null) {
+            try { if (displayWakeLock.isHeld()) displayWakeLock.release(); } catch (Throwable ignored) {}
+            displayWakeLock = null;
+        }
+        if (displayWakeToken != null) {
+            IBinder tok = displayWakeToken;
+            displayWakeToken = null;
+            try {
+                Object ipm = getSystemInterface("power", "android.os.IPowerManager$Stub");
+                if (ipm != null) {
+                    ipm.getClass().getMethod("releaseWakeLock", IBinder.class, int.class).invoke(ipm, tok, 0);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean resolveIsolatedGroup(Display d, int acceptedFlags) {
+        if ((acceptedFlags & KeepProtocol.VD_FLAG_OWN_DISPLAY_GROUP) == 0 || d == null) return false;
+        try {
+            Class<?> diCls = Class.forName("android.view.DisplayInfo");
+            Object di = diCls.getConstructor().newInstance();
+            Object ok = Display.class.getMethod("getDisplayInfo", diCls).invoke(d, di);
+            if (Boolean.TRUE.equals(ok)) {
+                return diCls.getField("displayGroupId").getInt(di) > 0;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (dmGlobal != null) {
+                Object di = dmGlobal.getClass().getMethod("getDisplayInfo", int.class).invoke(dmGlobal, d.getDisplayId());
+                if (di != null) {
+                    return di.getClass().getField("displayGroupId").getInt(di) > 0;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void maybeWakeIsolatedDisplay(Session s) {
+        if (s == null || !s.isolated || s.displayId <= 0) return;
+        try {
+            Display d = s.vd.getDisplay();
+            if (d == null || d.getState() == Display.STATE_ON) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if ((now - s.lastWakeAttemptMs) < 1500L) return;
+        s.lastWakeAttemptMs = now;
+        final int did = s.displayId;
+        policyExec.execute(() -> wakeIsolatedDisplay(did));
+    }
+
+    private void wakeIsolatedDisplay(int displayId) {
+        if (displayId <= 0) return;
+        try {
+            Object ipm = getSystemInterface("power", "android.os.IPowerManager$Stub");
+            if (ipm != null) {
+                for (Method m : ipm.getClass().getMethods()) {
+                    if (!"userActivity".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 4 && pts[0] == int.class && pts[1] == long.class
+                            && pts[2] == int.class && pts[3] == int.class) {
+                        m.invoke(ipm, displayId, SystemClock.uptimeMillis(), 0, 0);
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        execQuiet(new String[]{"/system/bin/cmd", "display", "power-on", String.valueOf(displayId)});
     }
 
     private boolean moveRunningTaskFromDefault(int displayId, String pkg) {
@@ -809,6 +972,7 @@ public final class KeepUserService extends Binder {
             sb.append("cmd appops set --user 0 ").append(p).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ");
             sb.append("cmd appops set --user 0 ").append(p).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ");
             sb.append("am set-standby-bucket --user 0 ").append(p).append(" active >/dev/null 2>&1; ");
+            sb.append("cmd app_hibernation set-state --user 0 ").append(p).append(" false >/dev/null 2>&1; ");
         }
         if (perfMode) {
             if (isSafePkg(targetPkg)) {

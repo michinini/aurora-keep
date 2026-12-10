@@ -24,6 +24,9 @@ public final class KeepProtocol {
     public static final int TX_INJECT_KEY      = IBinder.FIRST_CALL_TRANSACTION + 10;
     public static final int TX_STOP_SESSION    = IBinder.FIRST_CALL_TRANSACTION + 11;
 
+    public static final int VD_FLAG_OWN_DISPLAY_GROUP = 1 << 11; // 2048
+    public static final int VD_FLAG_ALWAYS_UNLOCKED   = 1 << 12; // 4096
+
     public static final class Snapshot {
         public final int displayId;
         public final String pkg;
@@ -45,12 +48,15 @@ public final class KeepProtocol {
         public final long nextTapAtMs;
         public final int parkedFps;
         public final int desiredOrient; // 0 = keep, 1 = portrait, 2 = landscape
+        public final int vdFlags;
+        public final boolean displayWakeHeld;
 
         Snapshot(int displayId, String pkg, int baseShortPx, int baseLongPx, int baseDpi,
                  int vdW, int vdH, boolean landscape, boolean autoRotate, boolean perfMode,
                  long startedAtMs, long leftViewerAtMs, boolean autoTapRunning,
                  int autoTapIntervalSec, float tapNormX, float tapNormY,
-                 long tapCount, long nextTapAtMs, int parkedFps, int desiredOrient) {
+                 long tapCount, long nextTapAtMs, int parkedFps, int desiredOrient,
+                 int vdFlags, boolean displayWakeHeld) {
             this.displayId = displayId;
             this.pkg = pkg;
             this.baseShortPx = baseShortPx;
@@ -71,7 +77,12 @@ public final class KeepProtocol {
             this.nextTapAtMs = nextTapAtMs;
             this.parkedFps = parkedFps;
             this.desiredOrient = desiredOrient;
+            this.vdFlags = vdFlags;
+            this.displayWakeHeld = displayWakeHeld;
         }
+
+        public boolean hasOwnDisplayGroup() { return (vdFlags & VD_FLAG_OWN_DISPLAY_GROUP) != 0; }
+        public boolean isAlwaysUnlocked() { return (vdFlags & VD_FLAG_ALWAYS_UNLOCKED) != 0; }
     }
 
     private KeepProtocol() {}
@@ -166,7 +177,9 @@ public final class KeepProtocol {
                         reply.readLong(),
                         reply.readLong(),
                         reply.readInt(),
-                        reply.readInt()
+                        reply.readInt(),
+                        reply.dataAvail() >= 4 ? reply.readInt() : 0,
+                        reply.dataAvail() >= 4 && reply.readInt() != 0
                 );
             } catch (Throwable t) {
                 return null;

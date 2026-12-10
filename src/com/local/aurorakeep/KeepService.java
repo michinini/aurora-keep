@@ -181,7 +181,7 @@ public final class KeepService extends Service {
                 .daemon(true)
                 .processNameSuffix("keepd")
                 .debuggable(false)
-                .version(4);
+                .version(5);
         createChannel();
         island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
             @Override public void onOpenSession() { launchViewer(); }
@@ -677,7 +677,9 @@ public final class KeepService extends Service {
                     || prev.landscape != next.landscape
                     || prev.vdW != next.vdW
                     || prev.vdH != next.vdH
-                    || prev.autoTapRunning != next.autoTapRunning));
+                    || prev.autoTapRunning != next.autoTapRunning
+                    || prev.vdFlags != next.vdFlags
+                    || prev.displayWakeHeld != next.displayWakeHeld));
             main.post(() -> {
                 acquireWakeLocks();
                 ensureForeground();

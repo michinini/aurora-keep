@@ -151,9 +151,9 @@ public final class MainActivity extends Activity {
     private LinearLayout libraryContainer;
 
     // Settings page
-    private View shizukuDot, batteryDot, notifDot;
+    private View shizukuDot, batteryDot, notifDot, displayGroupDot;
     private TextView shizukuSub, shizukuAction;
-    private TextView batterySub, notifSub;
+    private TextView batterySub, notifSub, displayGroupSub;
     private LinearLayout notifRow;
     private View notifDiv;
     private TextView sc45, sc60, sc75, sc100;
@@ -1210,6 +1210,17 @@ public final class MainActivity extends Activity {
         afkTrack.addView(afk30, segW(38));
         afkRow.addView(afkTrack);
         dispGroup.addView(afkRow);
+
+        dispGroup.addView(fullDivider());
+
+        LinearLayout grpRow = hRow();
+        grpRow.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 11.5f), UiKit.dp(this, 16), UiKit.dp(this, 11.5f));
+        grpRow.addView(text("Display group", 14.2f, UiKit.TEXT, TF_REG), weight1());
+        displayGroupDot = statusDot();
+        displayGroupSub = text("Idle", 12.2f, UiKit.TEXT_DIM, TF_REG);
+        grpRow.addView(displayGroupDot);
+        grpRow.addView(displayGroupSub);
+        dispGroup.addView(grpRow);
         col.addView(dispGroup);
 
         col.addView(sectionHeader("SESSION"));
@@ -1467,6 +1478,21 @@ public final class MainActivity extends Activity {
 
         boolean active = KeepService.hasActiveSession();
         KeepProtocol.Snapshot sn = KeepService.getSnapshot();
+        if (displayGroupSub != null && displayGroupDot != null) {
+            if (sn == null) {
+                setDot(displayGroupDot, UiKit.TEXT_MUTED);
+                displayGroupSub.setText("Idle");
+            } else if (sn.hasOwnDisplayGroup()) {
+                setDot(displayGroupDot, UiKit.OK);
+                displayGroupSub.setText(sn.displayWakeHeld ? "Isolated · Awake" : "Isolated");
+            } else if (sn.isAlwaysUnlocked()) {
+                setDot(displayGroupDot, UiKit.WARN);
+                displayGroupSub.setText("Shared · Unlocked");
+            } else {
+                setDot(displayGroupDot, UiKit.WARN);
+                displayGroupSub.setText("Shared (#" + sn.displayId + ")");
+            }
+        }
         List<String> saved = validLibraryApps();
 
         setDot(topPillDot, active ? UiKit.OK : UiKit.TEXT_MUTED);
