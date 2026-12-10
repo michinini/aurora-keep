@@ -182,17 +182,22 @@ public final class MainActivity extends Activity {
         }
     };
 
-    private final Shizuku.OnRequestPermissionResultListener shizukuPermRx = (code, res) -> runOnUiThread(() -> {
+    private final Shizuku.OnRequestPermissionResultListener shizukuPermRx = (code, res) -> main.post(() -> {
+        if (sc45 == null || isFinishing() || isDestroyed()) return;
         if (res == PackageManager.PERMISSION_GRANTED) syncWithDaemon();
         refreshUi(false);
     });
 
-    private final Shizuku.OnBinderReceivedListener shizukuBinderRx = () -> runOnUiThread(() -> {
+    private final Shizuku.OnBinderReceivedListener shizukuBinderRx = () -> main.post(() -> {
+        if (sc45 == null || isFinishing() || isDestroyed()) return;
         syncWithDaemon();
         refreshUi(false);
     });
 
-    private final Shizuku.OnBinderDeadListener shizukuBinderDead = () -> runOnUiThread(() -> refreshUi(false));
+    private final Shizuku.OnBinderDeadListener shizukuBinderDead = () -> main.post(() -> {
+        if (sc45 == null || isFinishing() || isDestroyed()) return;
+        refreshUi(false);
+    });
 
     private final Runnable retrySyncTask = () -> {
         if (!KeepService.isAgentConnected() && isShizukuAlive() && hasShizukuPerm()) {
@@ -244,10 +249,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        setContentView(buildRoot());
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderRx);
         Shizuku.addBinderDeadListener(shizukuBinderDead);
         Shizuku.addRequestPermissionResultListener(shizukuPermRx);
-        setContentView(buildRoot());
 
         IntentFilter sf = new IntentFilter();
         sf.addAction(KeepService.BROADCAST_STATE);
