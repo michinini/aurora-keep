@@ -47,7 +47,7 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 
 - Android 11 (API 30) or newer
 - [Shizuku](https://shizuku.rikka.app/) started via Wireless Debugging or ADB
-- **Unrestricted battery** (recommended so Android does not restrict background execution with the screen off)
+- **Unrestricted battery** for **both Aurora Keep and Shizuku** (strongly recommended so Android and OEM battery savers do not kill the background bridge or session while the screen is off)
 - **Notifications** on Android 13+ (for persistent session controls)
 - **Active internet connection** while the screen is off for online apps or games (disable OEM sleep policies that cut Wi-Fi or mobile data when locked; Aurora Keep itself runs locally and only uses the network for in-app update checks)
 - **Install unknown apps** (optional, only for in-app updates)
@@ -56,7 +56,7 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 
 1. Install and start **Shizuku**.
 2. Install `AuroraKeep.apk` from [Releases](https://github.com/michinini/aurora-keep/releases/latest).
-3. Open **Settings** inside Aurora Keep to approve Shizuku, enable unrestricted battery, and allow notifications.
+3. Open **Settings** inside Aurora Keep to approve Shizuku, enable unrestricted battery, and allow notifications — and set **Shizuku** itself to unrestricted battery in Android's app settings too.
 4. Pick the app or game you want in **Apps** (or from the **Device** screen) to start a session.
 5. In the fullscreen viewer, tap the thin pill along the right edge for **Home**, **Back**, **Rotate**, **Auto-tap**, **FPS**, **Hide**, and **Stop**.
 
