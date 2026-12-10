@@ -7,21 +7,21 @@ Unlike full Android emulators or virtual machines, Aurora Keep does not clone th
 > **Shizuku required.** No root access is needed, but [Shizuku](https://shizuku.rikka.app/) must be running (via Wireless Debugging or USB ADB) to host the virtual display daemon and forward input.
 
 <p align="center">
-  <img src="docs/screenshots/home-live.png" width="245" alt="Aurora Keep home screen with Roblox streaming live in the virtual display preview card" />
+  <img src="docs/screenshots/home-live.png" width="245" alt="Aurora Keep v1.3.0 home screen with compact Dynamic Pill and Roblox streaming in the virtual display card" />
   &nbsp;
-  <img src="docs/screenshots/home-idle.png" width="245" alt="Aurora Keep home screen when the virtual screen is idle and Shizuku is ready" />
+  <img src="docs/screenshots/home-idle.png" width="245" alt="Aurora Keep v1.3.0 idle screen on OLED black with liquid-glass controls" />
   &nbsp;
-  <img src="docs/screenshots/settings.png" width="245" alt="Aurora Keep settings tab showing Shizuku status, resolution, FPS caps, toggles, and version info" />
+  <img src="docs/screenshots/settings.png" width="245" alt="Aurora Keep v1.3.0 settings tab showing System, Display, Session, Dynamic pill toggle, and version info" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/viewer-controls.png" width="372" alt="Fullscreen viewer displaying measured FPS, network throughput, and the expanded 7-action control bar" />
+  <img src="docs/screenshots/viewer-controls.png" width="372" alt="Fullscreen viewer displaying FPS, network speed, and the liquid-glass 7-action control strip" />
   &nbsp;
-  <img src="docs/screenshots/viewer-autotap.png" width="372" alt="Fullscreen viewer showing the auto-tap interval panel and draggable crosshair target" />
+  <img src="docs/screenshots/viewer-autotap.png" width="372" alt="Fullscreen viewer showing the auto-tap interval panel and crosshair reticle" />
 </p>
 
 <p align="center">
-  <sub>Top left: captured on a Redmi 14C (HyperOS 3 / Android 16). Remaining panels are UI renders mirroring the v1.2.2 layout.</sub>
+  <sub>UI renders mirroring Aurora Keep v1.3.0 (incorporating a Roblox frame captured on Redmi 14C, HyperOS 3 / Android 16).</sub>
 </p>
 
 ## Download
@@ -34,13 +34,15 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 
 - Persistent Shizuku daemon (`daemon=true`) that owns the `VirtualDisplay`, CPU partial wake lock, task watchdog, and background surface parking, reconnecting automatically when you reopen Aurora Keep after swiping it from Recents
 - Binder `DeathRecipient` fallback that immediately swaps the virtual display onto a draining offscreen `64x64` `ImageReader` if the app process dies, preventing stalled render queues
-- Live preview card on the Home tab showing the active display in real time; double-tap the card (or tap **Fullscreen**) to open it fullscreen, and return via **Home** inside the viewer bar without interrupting the session
+- OLED black + smoked liquid-glass interface with a sliding glass dock thumb, specular rim highlights, spring touch feedback, native Android 12+ blur behind floating dialogs/overlays where supported, and zero continuous blur over fullscreen gameplay
+- Expanding top **Dynamic pill** inside the app for quick `Open`, `Auto-tap`, and `Stop` controls from any tab, plus an optional floating notch overlay while a session runs in the background (off by default; swipe up to dismiss until your next background hop)
+- Live preview card on the Device tab showing the active display in real time; double-tap the card (or tap **Open**) to enter fullscreen, and return via **Home** inside the viewer bar without interrupting the session
 - Automatic portrait and landscape rotation inside the fullscreen viewer while keeping the Home tab locked upright (horizontal streams frame centered at full width inside the preview card, with display density locked across swaps)
 - Single active session by design, with a confirmation prompt before switching away from a running app
 - Translucent **Tap to view again** overlay when returning to the fullscreen viewer after more than 30 seconds away while leaving the session active underneath
 - Real measured FPS (counted from unique `TextureView` frame timestamps while viewing, and acquired `ImageReader` buffers while parked) alongside live network throughput (`TrafficStats`)
 - Optional per-session auto-tap with a draggable target marker, test trigger, and intervals from `2 s` to `15 m` executed inside the Shizuku daemon so it keeps firing in the background or with the screen off (off by default)
-- Adjustable internal resolution (`45%`, `60%`, `75%`, `100%`), active FPS cap (`30`, `60`, `Auto`), background FPS cap (`5`, `10`, `15`, `30`), and an optional performance toggle (`deviceidle whitelist`, background app-ops, standby bucket `active`, `cmd game mode performance`, and fixed performance mode reverted when stopped)
+- Adjustable **Scale** (`45%`, `60%`, `75%`, `100%`), **FPS cap** (`30`, `60`, `Max`), **Idle FPS** (`5`, `10`, `15`, `30`), and **Boost** mode (`deviceidle whitelist`, background app-ops, standby bucket `active`, `cmd game mode performance`, and fixed performance mode reverted when stopped)
 - Plain Java built directly with Android SDK command-line tools (no Gradle wrapper)
 
 ## Requirements
@@ -50,6 +52,7 @@ Aurora Keep checks GitHub Releases automatically when opened and displays an inl
 - **Unrestricted battery** for **both Aurora Keep and Shizuku** (strongly recommended so Android and OEM battery savers do not kill the background bridge or session while the screen is off)
 - **Notifications** on Android 13+ (for persistent session controls)
 - **Active internet connection** while the screen is off for online apps or games (disable OEM sleep policies that cut Wi-Fi or mobile data when locked; Aurora Keep itself runs locally and only uses the network for in-app update checks)
+- **Display over other apps** (optional, only if you turn on **Dynamic pill** for background notch status)
 - **Install unknown apps** (optional, only for in-app updates)
 
 ## Setup

@@ -291,7 +291,7 @@ public final class SessionActivity extends Activity {
 
     private View buildUi() {
         root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF050709);
+        root.setBackgroundColor(0xFF000000);
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
                 fitSurfaceBounds();
@@ -378,8 +378,8 @@ public final class SessionActivity extends Activity {
     private void buildFpsPill() {
         fpsPill = makeText("0 FPS", 11.2f, UiKit.TEXT, TF_MED);
         fpsPill.setFontFeatureSettings("tnum");
-        fpsPill.setBackground(UiKit.roundRectStroke(0xBD0D1218, UiKit.dpf(this, 12), 1, 0x28FFFFFF));
-        fpsPill.setPadding(UiKit.dp(this, 9), UiKit.dp(this, 3.5f), UiKit.dp(this, 9), UiKit.dp(this, 3.5f));
+        fpsPill.setBackground(UiKit.glassDock(this, 13));
+        fpsPill.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 4), UiKit.dp(this, 10), UiKit.dp(this, 4));
         fpsLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         fpsLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         fpsLp.topMargin = UiKit.dp(this, 12);
@@ -441,7 +441,7 @@ public final class SessionActivity extends Activity {
     private void buildTapMarkersAndEditor() {
         int dotSz = UiKit.dp(this, 13);
         passiveDot = new View(this);
-        passiveDot.setBackground(UiKit.roundRectStroke(0x4062E8AA, dotSz * 0.5f, UiKit.dp(this, 1.5f), UiKit.ACCENT));
+        passiveDot.setBackground(UiKit.roundRectStroke(0x4234D399, dotSz * 0.5f, UiKit.dp(this, 1.5f), UiKit.OK));
         passiveDot.setClickable(false);
         passiveDot.setFocusable(false);
         passiveDot.setVisibility(View.GONE);
@@ -501,7 +501,7 @@ public final class SessionActivity extends Activity {
 
         tapEditor = new LinearLayout(this);
         tapEditor.setOrientation(LinearLayout.VERTICAL);
-        tapEditor.setBackground(UiKit.roundRectStroke(UiKit.POPOVER_BG, UiKit.dpf(this, 20), 1, UiKit.BORDER));
+        tapEditor.setBackground(UiKit.glassDock(this, 22));
         tapEditor.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 12), UiKit.dp(this, 14), UiKit.dp(this, 12));
         tapEditor.setClickable(true);
         tapEditor.setVisibility(View.GONE);
@@ -515,7 +515,7 @@ public final class SessionActivity extends Activity {
         head.addView(tapStatusTv);
         tapEditor.addView(head);
 
-        TextView hint = makeText("Drag the target onto the spot to tap", 11.5f, UiKit.TEXT_MUTED, TF_REG);
+        TextView hint = makeText("Drag reticle to target", 11.5f, UiKit.TEXT_MUTED, TF_REG);
         hint.setPadding(0, UiKit.dp(this, 2), 0, UiKit.dp(this, 9));
         tapEditor.addView(hint);
 
@@ -556,7 +556,7 @@ public final class SessionActivity extends Activity {
 
         TextView testBtn = makeText("Test", 12.5f, UiKit.TEXT, TF_MED);
         testBtn.setGravity(Gravity.CENTER);
-        testBtn.setBackground(UiKit.roundRect(UiKit.SURFACE_HIGH, UiKit.dpf(this, 12)));
+        testBtn.setBackground(UiKit.glassDroplet(this, 13));
         testBtn.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 8), UiKit.dp(this, 14), UiKit.dp(this, 8));
         UiKit.addPressFeedback(testBtn);
         testBtn.setOnClickListener(v -> {
@@ -617,28 +617,28 @@ public final class SessionActivity extends Activity {
         int curSec = sn != null ? sn.autoTapIntervalSec : prefs.getTapIntervalSec();
         if (running) {
             long rem = sn.nextTapAtMs > 0L ? Math.max(0L, sn.nextTapAtMs - SystemClock.elapsedRealtime()) : 0L;
-            tapStatusTv.setText("On · " + sn.tapCount + " sent · next " + KeepService.formatDuration(rem));
-            tapStatusTv.setTextColor(UiKit.ACCENT);
+            tapStatusTv.setText("On · " + sn.tapCount + " · next " + KeepService.formatDuration(rem));
+            tapStatusTv.setTextColor(UiKit.OK);
             tapToggleBtn.setText("Pause");
-            tapToggleBtn.setTextColor(0xFF1F1606);
-            tapToggleBtn.setBackground(UiKit.roundRect(UiKit.WARN, UiKit.dpf(this, 12)));
+            tapToggleBtn.setTextColor(0xFF1C1404);
+            tapToggleBtn.setBackground(UiKit.roundRect(UiKit.WARN, UiKit.dpf(this, 13)));
         } else {
             tapStatusTv.setText("Off");
             tapStatusTv.setTextColor(UiKit.TEXT_DIM);
             tapToggleBtn.setText("Start");
             tapToggleBtn.setTextColor(UiKit.ACCENT_INK);
-            tapToggleBtn.setBackground(UiKit.roundRect(UiKit.ACCENT, UiKit.dpf(this, 12)));
+            tapToggleBtn.setBackground(UiKit.glassWhitePill(this, 13));
         }
         for (int i = 0; i < INTERVAL_OPTIONS.length; i++) {
             boolean active = (INTERVAL_OPTIONS[i] == curSec);
-            intervalChips[i].setTextColor(active ? UiKit.ACCENT : UiKit.TEXT_DIM);
-            intervalChips[i].setBackground(UiKit.roundRectStroke(
-                    active ? UiKit.ACCENT_SOFT : UiKit.SURFACE_HIGH,
-                    UiKit.dpf(this, 10), 1, active ? 0x5562E8AA : 0x00000000));
+            intervalChips[i].setTextColor(active ? UiKit.OK : UiKit.TEXT_DIM);
+            intervalChips[i].setBackground(active
+                    ? UiKit.glassOkChip(this, 10)
+                    : UiKit.roundRect(0x99191D24, UiKit.dpf(this, 10)));
         }
         if (barTapIcon != null) {
-            barTapIcon.setTint(running ? UiKit.ACCENT : UiKit.TEXT);
-            barTapText.setTextColor(running ? UiKit.ACCENT : UiKit.TEXT_DIM);
+            barTapIcon.setTint(running ? UiKit.OK : UiKit.TEXT);
+            barTapText.setTextColor(running ? UiKit.OK : UiKit.TEXT_DIM);
         }
     }
 
@@ -673,7 +673,7 @@ public final class SessionActivity extends Activity {
         int tabW = UiKit.dp(this, 20);
         int tabH = UiKit.dp(this, 68);
         View pill = new View(this);
-        pill.setBackground(UiKit.roundRectStroke(0x99E4ECE8, UiKit.dpf(this, 4), 1, 0x55000000));
+        pill.setBackground(UiKit.roundRectStroke(0xB8F2F4F8, UiKit.dpf(this, 4), 1, 0x5A000000));
         FrameLayout.LayoutParams pLp = new FrameLayout.LayoutParams(UiKit.dp(this, 4.5f), UiKit.dp(this, 44));
         pLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         pLp.rightMargin = UiKit.dp(this, 2);
@@ -728,7 +728,7 @@ public final class SessionActivity extends Activity {
 
         controlScroll = new HorizontalScrollView(this);
         controlScroll.setHorizontalScrollBarEnabled(false);
-        controlScroll.setBackground(UiKit.roundRectStroke(UiKit.POPOVER_BG, UiKit.dpf(this, 20), 1, UiKit.BORDER));
+        controlScroll.setBackground(UiKit.glassDock(this, 22));
         controlScroll.setVisibility(View.GONE);
 
         LinearLayout bar = new LinearLayout(this);
@@ -736,7 +736,7 @@ public final class SessionActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(UiKit.dp(this, 6), UiKit.dp(this, 6), UiKit.dp(this, 6), UiKit.dp(this, 6));
 
-        bar.addView(makeBarAction(UiKit.Glyph.HOME, "Home", UiKit.ACCENT, () -> {
+        bar.addView(makeBarAction(UiKit.Glyph.HOME, "Home", UiKit.TEXT, () -> {
             controlScroll.setVisibility(View.GONE);
             returnToHome();
         }, false, false));
@@ -801,8 +801,8 @@ public final class SessionActivity extends Activity {
     private void refreshFpsActionTint() {
         if (barFpsIcon == null) return;
         boolean on = prefs.isShowFps();
-        barFpsIcon.setTint(on ? UiKit.ACCENT : UiKit.TEXT);
-        barFpsText.setTextColor(on ? UiKit.ACCENT : UiKit.TEXT_DIM);
+        barFpsIcon.setTint(on ? UiKit.OK : UiKit.TEXT);
+        barFpsText.setTextColor(on ? UiKit.OK : UiKit.TEXT_DIM);
     }
 
     private void updateHud() {
@@ -836,7 +836,7 @@ public final class SessionActivity extends Activity {
             long rem = sn.nextTapAtMs > 0L ? Math.max(0L, sn.nextTapAtMs - SystemClock.elapsedRealtime()) : 0L;
             if (sb.length() > 0) sb.append(" · ");
             sb.append("Tap ").append(KeepService.formatDuration(rem));
-            if (!showFps) color = UiKit.ACCENT;
+            if (!showFps) color = UiKit.OK;
         }
         fpsPill.setText(sb.toString());
         fpsPill.setTextColor(color);
@@ -856,7 +856,7 @@ public final class SessionActivity extends Activity {
 
     private void buildResumeCurtain() {
         curtain = new FrameLayout(this);
-        curtain.setBackgroundColor(0xC806090D);
+        curtain.setBackgroundColor(0xCF000000);
         curtain.setVisibility(View.GONE);
         curtain.setClickable(true);
         curtain.setFocusable(true);
@@ -878,7 +878,7 @@ public final class SessionActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setBackground(UiKit.roundRectStroke(0xEB11161D, UiKit.dpf(this, 26), 1, 0x28FFFFFF));
+        card.setBackground(UiKit.glassDock(this, 28));
         card.setPadding(UiKit.dp(this, 24), UiKit.dp(this, 22), UiKit.dp(this, 24), UiKit.dp(this, 18));
         card.setOnClickListener(v -> resumeAction.run());
 
@@ -907,7 +907,7 @@ public final class SessionActivity extends Activity {
 
         LinearLayout copy = new LinearLayout(this);
         copy.setOrientation(LinearLayout.VERTICAL);
-        curtainAppName = makeText("Session active", 12.2f, UiKit.ACCENT, TF_MED);
+        curtainAppName = makeText("Active", 12.2f, UiKit.OK, TF_MED);
         curtainAppName.setSingleLine(true);
         copy.addView(curtainAppName, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -935,7 +935,7 @@ public final class SessionActivity extends Activity {
 
         TextView resumeBtn = makeText("Resume", 13.5f, UiKit.ACCENT_INK, TF_MED);
         resumeBtn.setGravity(Gravity.CENTER);
-        resumeBtn.setBackground(UiKit.roundRect(UiKit.ACCENT, UiKit.dpf(this, 14)));
+        resumeBtn.setBackground(UiKit.glassWhitePill(this, 16));
         resumeBtn.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 10), UiKit.dp(this, 16), UiKit.dp(this, 10));
         UiKit.addPressFeedback(resumeBtn);
         resumeBtn.setOnClickListener(v -> resumeAction.run());
@@ -945,7 +945,7 @@ public final class SessionActivity extends Activity {
 
         TextView homeBtn = makeText("Home", 13.2f, UiKit.TEXT, TF_MED);
         homeBtn.setGravity(Gravity.CENTER);
-        homeBtn.setBackground(UiKit.roundRect(UiKit.SURFACE_HIGH, UiKit.dpf(this, 14)));
+        homeBtn.setBackground(UiKit.glassDroplet(this, 16));
         homeBtn.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 10), UiKit.dp(this, 16), UiKit.dp(this, 10));
         UiKit.addPressFeedback(homeBtn);
         homeBtn.setOnClickListener(v -> returnToHome());
@@ -954,9 +954,9 @@ public final class SessionActivity extends Activity {
         hBtnLp.rightMargin = UiKit.dp(this, 8);
         actions.addView(homeBtn, hBtnLp);
 
-        TextView stopBtn = makeText("Stop", 13.2f, UiKit.DANGER, TF_MED);
+        TextView stopBtn = makeText("Stop", 13.2f, 0xFFFFB8B8, TF_MED);
         stopBtn.setGravity(Gravity.CENTER);
-        stopBtn.setBackground(UiKit.roundRect(UiKit.DANGER_FILL, UiKit.dpf(this, 14)));
+        stopBtn.setBackground(UiKit.glassDangerPill(this, 16));
         stopBtn.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 10), UiKit.dp(this, 16), UiKit.dp(this, 10));
         UiKit.addPressFeedback(stopBtn);
         stopBtn.setOnClickListener(v -> {
@@ -1152,11 +1152,11 @@ public final class SessionActivity extends Activity {
             super(ctx);
             ring.setStyle(Paint.Style.STROKE);
             ring.setStrokeWidth(UiKit.dpf(ctx, 2f));
-            ring.setColor(UiKit.ACCENT);
+            ring.setColor(0xF2FFFFFF);
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(0x2A62E8AA);
+            fill.setColor(0x2834D399);
             dot.setStyle(Paint.Style.FILL);
-            dot.setColor(UiKit.ACCENT);
+            dot.setColor(UiKit.OK);
         }
 
         @Override

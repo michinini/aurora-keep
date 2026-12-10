@@ -21,6 +21,7 @@ public final class Prefs {
     private static final String KEY_AUTO_ROTATE = "auto_rotate";
     private static final String KEY_PERF_MODE = "perf_mode";
     private static final String KEY_SHOW_FPS = "show_fps";
+    private static final String KEY_DYNAMIC_PILL = "dynamic_pill";
     private static final String KEY_TAP_INTERVAL = "tap_interval_sec";
     private static final String KEY_TAP_X = "tap_norm_x";
     private static final String KEY_TAP_Y = "tap_norm_y";
@@ -53,6 +54,10 @@ public final class Prefs {
 
     public boolean isShowFps() { return sp.getBoolean(KEY_SHOW_FPS, true); }
     public void setShowFps(boolean v) { sp.edit().putBoolean(KEY_SHOW_FPS, v).apply(); }
+
+    /** Optional system-wide Dynamic Island pill hugging the top cutout while running in the background. */
+    public boolean isDynamicPill() { return sp.getBoolean(KEY_DYNAMIC_PILL, false); }
+    public void setDynamicPill(boolean v) { sp.edit().putBoolean(KEY_DYNAMIC_PILL, v).apply(); }
 
     /** Interval in seconds for the optional anti-idle / auto-tap marker (default 10 min = 600 s). */
     public int getTapIntervalSec() { return clamp(sp.getInt(KEY_TAP_INTERVAL, 600), 2, 1800); }

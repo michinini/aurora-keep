@@ -74,10 +74,12 @@ public final class KeepService extends Service {
     private static final int OWNER_HOME = 1;
     private static final int OWNER_FULLSCREEN = 2;
     private volatile int surfaceOwner = OWNER_NONE;
+    private volatile boolean mainForeground = false;
     private volatile boolean viewerAttached = false;
     private volatile boolean curtainPending = false;
     private volatile long lastOrientFlipMs = 0L;
     private Surface waitingSurface;
+    private DynamicIslandController island;
 
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
@@ -107,6 +109,7 @@ public final class KeepService extends Service {
             snap = null;
             activeLabel = null;
             stopForegroundSafely();
+            main.post(KeepService.this::syncDynamicIsland);
             notifyState();
         }
     };
@@ -179,6 +182,10 @@ public final class KeepService extends Service {
                 .debuggable(false)
                 .version(3);
         createChannel();
+        island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
+            @Override public void onOpenSession() { launchViewer(); }
+            @Override public void onStopSession() { stopSessionExplicit(true); }
+        });
         Shizuku.addBinderReceivedListenerSticky(binderRx);
         Shizuku.addBinderDeadListener(binderDead);
         startSyncLoop();
@@ -209,6 +216,7 @@ public final class KeepService extends Service {
                 ag.setAutoRotate(prefs.isAutoRotate());
                 pullSnapshotNow();
             }
+            main.post(KeepService.this::syncDynamicIsland);
             return START_NOT_STICKY;
         }
         if (ACTION_SYNC.equals(action)) {
@@ -258,6 +266,7 @@ public final class KeepService extends Service {
     @Override
     public void onDestroy() {
         stopSyncLoop();
+        if (island != null) island.hide();
         releaseWakeLocks();
         Shizuku.removeBinderReceivedListener(binderRx);
         Shizuku.removeBinderDeadListener(binderDead);
@@ -390,12 +399,31 @@ public final class KeepService extends Service {
 
     public boolean isFullscreenActive() { return surfaceOwner == OWNER_FULLSCREEN; }
 
+    public void setMainForeground(boolean fg) {
+        mainForeground = fg;
+        if (!fg && island != null) island.resetDismissal();
+        main.post(this::syncDynamicIsland);
+    }
+
+    private void syncDynamicIsland() {
+        DynamicIslandController ctrl = island;
+        if (ctrl == null) return;
+        KeepProtocol.Snapshot sn = snap;
+        boolean inApp = mainForeground || surfaceOwner != OWNER_NONE;
+        boolean show = (sn != null || pendingPkg != null) && !inApp;
+        String pkg = sn != null ? sn.pkg : pendingPkg;
+        int fps = sn != null ? sn.parkedFps : -1;
+        boolean tap = sn != null && sn.autoTapRunning;
+        ctrl.sync(prefs.isDynamicPill(), show, pkg, activeLabel, getElapsedMs(), fps, tap);
+    }
+
     public synchronized void attachHomeSurface(Surface surface) {
         if (surfaceOwner == OWNER_FULLSCREEN || surface == null || !surface.isValid()) return;
         surfaceOwner = OWNER_HOME;
         viewerAttached = true;
         waitingSurface = surface;
         curtainPending = false;
+        main.post(this::syncDynamicIsland);
         KeepProtocol.Client ag = agent;
         if (snap != null && ag != null && ag.isAlive()) {
             ag.setSurface(surface, prefs.getActiveFps(), false);
@@ -413,12 +441,15 @@ public final class KeepService extends Service {
             ag.setSurface(null, prefs.getAfkFps(), markLeftNow);
             pullSnapshotNow();
         }
+        if (markLeftNow && island != null) island.resetDismissal();
+        main.post(this::syncDynamicIsland);
     }
 
     public synchronized void attachViewerSurface(Surface surface, boolean allowImmediate) {
         surfaceOwner = OWNER_FULLSCREEN;
         waitingSurface = surface;
         viewerAttached = (surface != null && surface.isValid());
+        main.post(this::syncDynamicIsland);
         if (!viewerAttached) return;
         if (allowImmediate) {
             curtainPending = false;
@@ -468,6 +499,8 @@ public final class KeepService extends Service {
             ag.setSurface(null, prefs.getAfkFps(), true);
             pullSnapshotNow();
         }
+        if (island != null) island.resetDismissal();
+        main.post(this::syncDynamicIsland);
     }
 
     public synchronized void parkAnySurface() {
@@ -541,6 +574,7 @@ public final class KeepService extends Service {
         curtainPending = false;
         waitingSurface = null;
         releaseWakeLocks();
+        main.post(this::syncDynamicIsland);
     }
 
     private void startSyncLoop() {
@@ -608,6 +642,7 @@ public final class KeepService extends Service {
                 acquireWakeLocks();
                 ensureForeground();
                 updateNotification();
+                syncDynamicIsland();
                 if (structural) notifyState();
                 else notifyStats();
             });
