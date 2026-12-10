@@ -23,6 +23,7 @@ public final class Prefs {
     private static final String KEY_SHOW_FPS = "show_fps";
     private static final String KEY_DYNAMIC_PILL = "dynamic_pill";
     private static final String KEY_ISOLATE_DISPLAY = "isolate_display";
+    private static final String KEY_MUTE_BG = "mute_bg";
     private static final String KEY_TAP_INTERVAL = "tap_interval_sec";
     private static final String KEY_TAP_X = "tap_norm_x";
     private static final String KEY_TAP_Y = "tap_norm_y";
@@ -63,6 +64,10 @@ public final class Prefs {
     /** Opt-in OWN_DISPLAY_GROUP flag for screen-off testing (off by default to prevent black screens on stricter ROMs). */
     public boolean isIsolateDisplay() { return sp.getBoolean(KEY_ISOLATE_DISPLAY, false); }
     public void setIsolateDisplay(boolean v) { sp.edit().putBoolean(KEY_ISOLATE_DISPLAY, v).apply(); }
+
+    /** Mutes the target package's PLAY_AUDIO / TAKE_AUDIO_FOCUS appops while hidden, closed, or screen-off. */
+    public boolean isMuteBg() { return sp.getBoolean(KEY_MUTE_BG, true); }
+    public void setMuteBg(boolean v) { sp.edit().putBoolean(KEY_MUTE_BG, v).apply(); }
 
     /** Interval in seconds for the optional anti-idle / auto-tap marker (default 10 min = 600 s). */
     public int getTapIntervalSec() { return clamp(sp.getInt(KEY_TAP_INTERVAL, 600), 2, 1800); }

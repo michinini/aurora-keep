@@ -181,7 +181,7 @@ public final class KeepService extends Service {
                 .daemon(true)
                 .processNameSuffix("keepd")
                 .debuggable(false)
-                .version(6);
+                .version(7);
         createChannel();
         UpdateCheckJob.schedule(this);
         island = new DynamicIslandController(this, new DynamicIslandController.Callbacks() {
@@ -216,6 +216,7 @@ public final class KeepService extends Service {
             KeepProtocol.Client ag = agent;
             if (ag != null && ag.isAlive() && snap != null) {
                 ag.setAutoRotate(prefs.isAutoRotate());
+                ag.setMuteBg(prefs.isMuteBg());
                 pullSnapshotNow();
             }
             main.post(KeepService.this::syncDynamicIsland);
@@ -385,7 +386,7 @@ public final class KeepService extends Service {
                 prefs.getActiveFps(), prefs.getAfkFps(),
                 prefs.isPerfMode(), prefs.isAutoRotate(),
                 prefs.getTapNormX(), prefs.getTapNormY(), prefs.getTapIntervalSec(),
-                initialSurface, prefs.isIsolateDisplay());
+                initialSurface, prefs.isIsolateDisplay(), prefs.isMuteBg());
         if (did <= 0) {
             failLaunch("Could not start virtual display. Check Shizuku.");
             return;

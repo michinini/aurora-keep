@@ -23,8 +23,12 @@ import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -58,6 +62,12 @@ public final class KeepUserService extends Binder {
             VD_FLAGS_BASE
     };
 
+    private static final int AUDIO_RESET = 0;
+    private static final int AUDIO_MUTE  = 1;
+    private static final int AUDIO_ALLOW = 2;
+    private static final long MUTE_HANDOFF_DELAY_MS = 650L;
+    private static final File MUTED_MARKER = new File("/data/local/tmp/aurora_keep_muted_pkg");
+
     private static final Set<String> PROTECTED_PKGS = new HashSet<>(Arrays.asList(
             "android",
             "com.android.systemui",
@@ -84,6 +94,8 @@ public final class KeepUserService extends Binder {
         final long startedAtMs;
         volatile boolean displayWakeHeld;
         volatile long lastWakeAttemptMs;
+        volatile boolean muteInBg;
+        boolean audioMuted;
 
         Surface clientSurface;
         ImageReader parkingReader;
@@ -145,6 +157,7 @@ public final class KeepUserService extends Binder {
     private final ExecutorService policyExec = Executors.newSingleThreadExecutor(r -> daemonThread(r, "keepd-policy"));
     private final ScheduledExecutorService tapExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-tap"));
     private final ScheduledExecutorService watchExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-watch"));
+    private final ScheduledExecutorService audioExec = Executors.newSingleThreadScheduledExecutor(r -> daemonThread(r, "keepd-audio"));
 
     private HandlerThread parkThread;
     private Handler parkHandler;
@@ -159,6 +172,7 @@ public final class KeepUserService extends Binder {
     private Session active;
     private ScheduledFuture<?> tapFuture;
     private ScheduledFuture<?> watchFuture;
+    private ScheduledFuture<?> pendingMuteFuture;
     private PowerManager.WakeLock daemonWakeLock;
     private PowerManager.WakeLock displayWakeLock;
     private IBinder displayWakeToken;
@@ -175,6 +189,7 @@ public final class KeepUserService extends Binder {
                     active.leftViewerAtMs = SystemClock.elapsedRealtime();
                 }
                 attachSurfaceLocked(active, null, active.afkFps);
+                syncAudioMuteLocked(active, true);
             }
         }
     };
@@ -220,6 +235,9 @@ public final class KeepUserService extends Binder {
             imInject = imCls.getMethod("injectInputEvent", InputEvent.class, int.class);
             setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
             initialized = dmgCreate != null;
+            if (initialized) {
+                audioExec.execute(KeepUserService::recoverStaleMutedPkg);
+            }
             if (initialized && displayListener == null && shellCtx != null) {
                 try {
                     DisplayManager dm = (DisplayManager) shellCtx.getSystemService(Context.DISPLAY_SERVICE);
@@ -229,7 +247,12 @@ public final class KeepUserService extends Binder {
                             @Override public void onDisplayRemoved(int displayId) {}
                             @Override public void onDisplayChanged(int displayId) {
                                 Session s;
-                                synchronized (lock) { s = active; }
+                                synchronized (lock) {
+                                    s = active;
+                                    if (s != null && displayId == Display.DEFAULT_DISPLAY) {
+                                        syncAudioMuteLocked(s, true);
+                                    }
+                                }
                                 if (s != null && s.isolated && s.displayId == displayId) {
                                     maybeWakeIsolatedDisplay(s);
                                 }
@@ -339,8 +362,10 @@ public final class KeepUserService extends Binder {
                     int tapSec = data.readInt();
                     Surface s = data.readInt() != 0 ? Surface.CREATOR.createFromParcel(data) : null;
                     boolean isolateDisplay = data.dataAvail() >= 4 && data.readInt() != 0;
+                    boolean muteInBg = data.dataAvail() < 4 || data.readInt() != 0;
                     int did = startSession(selfPkg, targetPkg, activity, shortPx, longPx, dpi,
-                            initLand, activeFps, afkFps, perfMode, autoRot, tapX, tapY, tapSec, s, isolateDisplay);
+                            initLand, activeFps, afkFps, perfMode, autoRot, tapX, tapY, tapSec, s,
+                            isolateDisplay, muteInBg);
                     reply.writeNoException();
                     reply.writeInt(did);
                     return true;
@@ -366,6 +391,7 @@ public final class KeepUserService extends Binder {
                                 active.leftViewerAtMs = SystemClock.elapsedRealtime();
                             }
                             attachSurfaceLocked(active, s, fps);
+                            syncAudioMuteLocked(active, markLeft);
                         }
                     }
                     reply.writeNoException();
@@ -448,6 +474,17 @@ public final class KeepUserService extends Binder {
                     ioExec.execute(() -> injectKey(key));
                     return true;
                 }
+                case KeepProtocol.TX_SET_MUTE_BG: {
+                    data.enforceInterface(KeepProtocol.DESCRIPTOR);
+                    boolean mute = data.readInt() != 0;
+                    synchronized (lock) {
+                        if (active != null) {
+                            active.muteInBg = mute;
+                            syncAudioMuteLocked(active, true);
+                        }
+                    }
+                    return true;
+                }
                 case KeepProtocol.TX_STOP_SESSION: {
                     data.enforceInterface(KeepProtocol.DESCRIPTOR);
                     boolean force = data.readInt() != 0;
@@ -484,7 +521,7 @@ public final class KeepUserService extends Binder {
                              int shortPx, int longPx, int dpi, boolean initLand,
                              int activeFps, int afkFps, boolean perfMode, boolean autoRot,
                              float tapX, float tapY, int tapSec, Surface initialSurface,
-                             boolean isolateDisplay) {
+                             boolean isolateDisplay, boolean muteInBg) {
         ensureInit();
         if (!initialized || dmgCreate == null) {
             if (initialSurface != null) try { initialSurface.release(); } catch (Throwable ignored) {}
@@ -568,10 +605,12 @@ public final class KeepUserService extends Binder {
             s.parkingReader = bootReader;
             s.parkingSurface = attachSurface;
         }
+        s.muteInBg = muteInBg;
         synchronized (lock) {
             active = s;
             acquireWakeLockLocked(s);
             startWatchdogLocked();
+            syncAudioMuteLocked(s, false);
         }
         configureRotationPolicy(did, autoRot);
         // Launch immediately without waiting behind shell policy commands; wake isolated display groups first.
@@ -672,7 +711,10 @@ public final class KeepUserService extends Binder {
         watchFuture = watchExec.scheduleWithFixedDelay(() -> {
             try {
                 Session s;
-                synchronized (lock) { s = active; }
+                synchronized (lock) {
+                    s = active;
+                    if (s != null) syncAudioMuteLocked(s, true);
+                }
                 if (s == null) return;
                 if (s.isolated) maybeWakeIsolatedDisplay(s);
                 int live = queryLiveTask(s.displayId);
@@ -712,14 +754,24 @@ public final class KeepUserService extends Binder {
 
     private void stopActiveSession(boolean forceStop) {
         Session s;
+        boolean restoreAudio = false;
         synchronized (lock) {
             s = active;
             active = null;
+            cancelPendingMuteLocked();
             cancelTapLocked(s);
             stopWatchdogLocked();
             releaseWakeLockLocked();
+            if (s != null) {
+                restoreAudio = s.audioMuted;
+                s.audioMuted = false;
+            }
         }
         if (s == null) return;
+        if (!s.pkg.isEmpty() && (restoreAudio || MUTED_MARKER.exists())) {
+            final String pkgToRestore = s.pkg;
+            audioExec.execute(() -> applyAudioAppOps(pkgToRestore, AUDIO_RESET));
+        }
         Set<String> toStop = new LinkedHashSet<>();
         if (forceStop) {
             if (!s.pkg.isEmpty()) toStop.add(s.pkg);
@@ -1146,6 +1198,117 @@ public final class KeepUserService extends Binder {
         return MotionEvent.obtain(src.getDownTime(), src.getEventTime(), src.getAction(),
                 n, props, coords, src.getMetaState(), src.getButtonState(),
                 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
+    private void cancelPendingMuteLocked() {
+        if (pendingMuteFuture != null) {
+            try { pendingMuteFuture.cancel(false); } catch (Throwable ignored) {}
+            pendingMuteFuture = null;
+        }
+    }
+
+    private void syncAudioMuteLocked(Session s, boolean immediate) {
+        if (s == null || !isSafePkg(s.pkg) || PROTECTED_PKGS.contains(s.pkg)) return;
+        boolean screenOn = isMainScreenOn();
+        boolean wantMute = s.muteInBg && (s.clientSurface == null || !screenOn);
+        cancelPendingMuteLocked();
+        if (wantMute == s.audioMuted) return;
+        if (!wantMute || immediate || !screenOn) {
+            s.audioMuted = wantMute;
+            final String pkg = s.pkg;
+            final int mode = wantMute ? AUDIO_MUTE : AUDIO_ALLOW;
+            audioExec.execute(() -> applyAudioAppOps(pkg, mode));
+        } else {
+            // Brief grace window avoids an audible dip when switching between Home preview and fullscreen viewer.
+            final Session target = s;
+            pendingMuteFuture = audioExec.schedule(() -> {
+                String pkgToMute = null;
+                synchronized (lock) {
+                    pendingMuteFuture = null;
+                    if (active == target && target.muteInBg
+                            && (target.clientSurface == null || !isMainScreenOn())
+                            && !target.audioMuted) {
+                        target.audioMuted = true;
+                        pkgToMute = target.pkg;
+                    }
+                }
+                if (pkgToMute != null) {
+                    applyAudioAppOps(pkgToMute, AUDIO_MUTE);
+                }
+            }, MUTE_HANDOFF_DELAY_MS, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private boolean isMainScreenOn() {
+        if (shellCtx == null) return true;
+        try {
+            PowerManager pm = (PowerManager) shellCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) return false;
+        } catch (Throwable ignored) {}
+        try {
+            DisplayManager dm = (DisplayManager) shellCtx.getSystemService(Context.DISPLAY_SERVICE);
+            Display d0 = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+            if (d0 != null) {
+                int st = d0.getState();
+                if (st != Display.STATE_ON && st != Display.STATE_UNKNOWN) return false;
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static void applyAudioAppOps(String pkg, int mode) {
+        if (!isSafePkg(pkg) || PROTECTED_PKGS.contains(pkg)) return;
+        if (mode == AUDIO_MUTE) {
+            writeMutedMarker(pkg);
+            execQuiet(new String[]{
+                    "/system/bin/sh", "-c",
+                    "cmd appops set --user 0 " + pkg + " PLAY_AUDIO ignore >/dev/null 2>&1; "
+                            + "cmd appops set --user 0 " + pkg + " TAKE_AUDIO_FOCUS ignore >/dev/null 2>&1"
+            });
+        } else {
+            String playMode = (mode == AUDIO_ALLOW) ? "allow" : "default";
+            execQuiet(new String[]{
+                    "/system/bin/sh", "-c",
+                    "cmd appops set --user 0 " + pkg + " PLAY_AUDIO " + playMode + " >/dev/null 2>&1; "
+                            + "cmd appops set --user 0 " + pkg + " TAKE_AUDIO_FOCUS default >/dev/null 2>&1"
+            });
+            clearMutedMarker(pkg);
+        }
+    }
+
+    private static void recoverStaleMutedPkg() {
+        if (!MUTED_MARKER.isFile()) return;
+        try (FileInputStream in = new FileInputStream(MUTED_MARKER)) {
+            byte[] buf = new byte[192];
+            int n = in.read(buf);
+            String pkg = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8).trim() : "";
+            if (isSafePkg(pkg) && !PROTECTED_PKGS.contains(pkg)) {
+                applyAudioAppOps(pkg, AUDIO_RESET);
+            } else {
+                try { MUTED_MARKER.delete(); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void writeMutedMarker(String pkg) {
+        try (FileOutputStream out = new FileOutputStream(MUTED_MARKER, false)) {
+            out.write(pkg.getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+    }
+
+    private static void clearMutedMarker(String pkg) {
+        if (!MUTED_MARKER.isFile()) return;
+        try {
+            byte[] buf = new byte[192];
+            int n;
+            try (FileInputStream in = new FileInputStream(MUTED_MARKER)) {
+                n = in.read(buf);
+            }
+            String cur = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8).trim() : "";
+            if (cur.isEmpty() || cur.equals(pkg)) {
+                MUTED_MARKER.delete();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void execQuiet(String[] cmd) {

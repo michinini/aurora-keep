@@ -23,6 +23,7 @@ public final class KeepProtocol {
     public static final int TX_INJECT_MOTION   = IBinder.FIRST_CALL_TRANSACTION + 9;
     public static final int TX_INJECT_KEY      = IBinder.FIRST_CALL_TRANSACTION + 10;
     public static final int TX_STOP_SESSION    = IBinder.FIRST_CALL_TRANSACTION + 11;
+    public static final int TX_SET_MUTE_BG     = IBinder.FIRST_CALL_TRANSACTION + 12;
 
     public static final int VD_FLAG_OWN_DISPLAY_GROUP = 1 << 11; // 2048
     public static final int VD_FLAG_ALWAYS_UNLOCKED   = 1 << 12; // 4096
@@ -113,7 +114,7 @@ public final class KeepProtocol {
                                 int shortPx, int longPx, int dpi, boolean initialLandscape,
                                 int activeFps, int afkFps, boolean perfMode, boolean autoRotate,
                                 float tapX, float tapY, int tapIntervalSec, Surface surface,
-                                boolean isolateDisplay) {
+                                boolean isolateDisplay, boolean muteInBg) {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
             try {
@@ -139,6 +140,7 @@ public final class KeepProtocol {
                     data.writeInt(0);
                 }
                 data.writeInt(isolateDisplay ? 1 : 0);
+                data.writeInt(muteInBg ? 1 : 0);
                 remote.transact(TX_START_SESSION, data, reply, 0);
                 reply.readException();
                 return reply.readInt();
@@ -288,6 +290,18 @@ public final class KeepProtocol {
                 data.writeInterfaceToken(DESCRIPTOR);
                 data.writeInt(keyCode);
                 remote.transact(TX_INJECT_KEY, data, null, IBinder.FLAG_ONEWAY);
+            } catch (Throwable ignored) {
+            } finally {
+                data.recycle();
+            }
+        }
+
+        public void setMuteBg(boolean muteInBg) {
+            Parcel data = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeInt(muteInBg ? 1 : 0);
+                remote.transact(TX_SET_MUTE_BG, data, null, IBinder.FLAG_ONEWAY);
             } catch (Throwable ignored) {
             } finally {
                 data.recycle();

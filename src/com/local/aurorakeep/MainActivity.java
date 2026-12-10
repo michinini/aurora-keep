@@ -163,6 +163,7 @@ public final class MainActivity extends Activity {
     private UiKit.ToggleSwitch autoRotSwitch;
     private UiKit.ToggleSwitch perfSwitch;
     private UiKit.ToggleSwitch fpsSwitch;
+    private UiKit.ToggleSwitch muteBgSwitch;
     private UiKit.ToggleSwitch pillSwitch;
     private TextView pillSub;
     private TextView updateSub;
@@ -1279,6 +1280,16 @@ public final class MainActivity extends Activity {
 
         sessGroup.addView(fullDivider());
 
+        muteBgSwitch = new UiKit.ToggleSwitch(this);
+        sessGroup.addView(toggleRow("Mute in background", "Silence when hidden or locked", muteBgSwitch, () -> {
+            boolean next = !prefs.isMuteBg();
+            prefs.setMuteBg(next);
+            muteBgSwitch.setChecked(next, true);
+            notifyServicePrefs();
+        }));
+
+        sessGroup.addView(fullDivider());
+
         pillSwitch = new UiKit.ToggleSwitch(this);
         LinearLayout pillRow = tapRow(this::toggleDynamicPill);
         pillRow.setPadding(UiKit.dp(this, 16), UiKit.dp(this, 12), UiKit.dp(this, 16), UiKit.dp(this, 12));
@@ -1463,6 +1474,7 @@ public final class MainActivity extends Activity {
         autoRotSwitch.setChecked(prefs.isAutoRotate(), animate);
         perfSwitch.setChecked(prefs.isPerfMode(), animate);
         fpsSwitch.setChecked(prefs.isShowFps(), animate);
+        if (muteBgSwitch != null) muteBgSwitch.setChecked(prefs.isMuteBg(), animate);
         boolean pillOn = prefs.isDynamicPill() && Settings.canDrawOverlays(this);
         pillSwitch.setChecked(pillOn, animate);
         pillSub.setText(pillOn ? "Active around front camera" : "Notch overlay while AFK");
