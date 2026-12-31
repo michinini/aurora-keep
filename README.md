@@ -92,7 +92,7 @@ KEYSTORE_PASS=changeit \
 sh build.sh
 ```
 
-Reuse the same keystore across releases so Android allows in-place updates from the built-in updater.
+By default, the build script reads `~/.config/aurora-keep/signing.env` and uses `~/.config/aurora-keep/aurorakeep-release.p12` when present. `AURORA_KEEP_SIGNING_ENV` can point at another private env file. Reuse and securely back up the same keystore for every release so Android allows in-place updates from the built-in updater. Never commit the keystore or its password.
 
 ## Notes
 
