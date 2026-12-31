@@ -1,5 +1,10 @@
 #!/system/bin/sh
 set -e
+SOURCE_HOME="${HOME:-/data/user/0/com.agy/files}"
+SIGNING_ENV_FILE="${AURORA_KEEP_SIGNING_ENV:-$SOURCE_HOME/.config/aurora-keep/signing.env}"
+if [ -r "$SIGNING_ENV_FILE" ]; then
+  . "$SIGNING_ENV_FILE"
+fi
 if [ -z "${JAVA_HOME:-}" ]; then
   JAVA_HOME="/data/user/0/com.agy/files/usr/lib/jvm/java-17-openjdk"
 fi
@@ -11,7 +16,7 @@ PROJ="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 BUILD="$PROJ/build"
 AJAR="${ANDROID_JAR:-$PROJ/tools/android.jar}"
 LIBS="$PROJ/libs/shizuku-api.jar:$PROJ/libs/shizuku-provider.jar:$PROJ/libs/shizuku-shared.jar:$PROJ/libs/shizuku-aidl.jar:$PROJ/libs/annotation.jar"
-KS="${KEYSTORE_PATH:-$PROJ/aurorakeep.jks}"
+KS="${KEYSTORE_PATH:-$SOURCE_HOME/.config/aurora-keep/aurorakeep-release.p12}"
 KS_ALIAS="${KEY_ALIAS:-aurorakeep}"
 KS_PASS="${KEYSTORE_PASS:-aurorakeep123}"
 KEY_PASS="${KEY_PASS:-$KS_PASS}"
