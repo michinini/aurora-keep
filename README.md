@@ -1,5 +1,15 @@
 # Aurora Keep
 
+## Unreleased (1.3.7)
+
+- Give cold Shizuku/virtual-display startup up to 18 seconds on slower or memory-constrained devices.
+- Keep the viewer open with a clear retry/back message if Shizuku does not answer, instead of silently finishing the viewer.
+- Add a 14-second Shizuku daemon bind timeout so failed bindings do not leave launch requests stuck indefinitely.
+
+### Install note for 1.3.7
+
+Version 1.3.7 is signed with a new release key because the previous private signing key was unavailable. Android cannot install it as an in-place update over v1.3.6: uninstall v1.3.6 first, then install v1.3.7. Uninstalling clears Aurora Keep's local preferences. Keep the new release keystore backed up and use it for every later release; then the in-app updater can install future updates normally.
+
 Runs an installed Android app or game inside an isolated virtual display backed by a persistent Shizuku daemon, so it keeps running in the background — even while you switch to other apps, lock the phone with the screen off (not powered off completely), or swipe Aurora Keep out of Recents.
 
 Unlike full Android emulators or virtual machines, Aurora Keep does not clone the OS or duplicate app storage. It runs a single active session using the app already installed on your phone.

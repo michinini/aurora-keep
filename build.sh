@@ -1,7 +1,10 @@
 #!/system/bin/sh
 set -e
-export JAVA_HOME="/data/user/0/com.agy/files/usr/lib/jvm/java-17-openjdk"
-export PATH="$JAVA_HOME/bin:/data/user/0/com.agy/files/usr/bin:$PATH"
+if [ -z "${JAVA_HOME:-}" ]; then
+  JAVA_HOME="/data/user/0/com.agy/files/usr/lib/jvm/java-17-openjdk"
+fi
+export JAVA_HOME
+export PATH="$JAVA_HOME/bin:${PREFIX:+$PREFIX/bin:}${PATH:-/system/bin:/system/xbin}"
 export HOME="/data/user/0/com.agy/files"
 
 PROJ="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"

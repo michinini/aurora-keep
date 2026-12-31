@@ -47,6 +47,8 @@ import java.util.Locale;
 public final class SessionActivity extends Activity {
     private static final int MAX_PTRS = 10;
     private static final long MOVE_INTERVAL_MS = 8L;
+    // Shizuku user-service startup can take several seconds on cold/low-memory OEM devices.
+    private static final long LAUNCH_GRACE_MS = 18_000L;
     private static final int FPS_RING = 256;
     private static final int[] INTERVAL_OPTIONS = {2, 10, 30, 60, 300, 600, 900};
     private static final Typeface TF_MED = Typeface.create("sans-serif-medium", Typeface.NORMAL);
@@ -101,6 +103,10 @@ public final class SessionActivity extends Activity {
     private int appliedBufH = 0;
     private long lastMoveMs = 0L;
     private long launchGraceUntilMs = 0L;
+    private final Runnable launchTimeout = () -> {
+        if (launchGraceUntilMs <= 0L || KeepService.hasActiveSession()) return;
+        showLaunchFailure();
+    };
 
     private final Runnable hudTicker = new Runnable() {
         @Override
@@ -127,7 +133,7 @@ public final class SessionActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
         if (getIntent() != null && getIntent().getBooleanExtra("launching", false)) {
-            launchGraceUntilMs = SystemClock.elapsedRealtime() + 3500L;
+            launchGraceUntilMs = SystemClock.elapsedRealtime() + LAUNCH_GRACE_MS;
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         for (int c = 1; c <= MAX_PTRS; c++) {
@@ -140,6 +146,7 @@ public final class SessionActivity extends Activity {
         }
         setContentView(buildUi());
         applyImmersive();
+        if (launchGraceUntilMs > 0L) main.postDelayed(launchTimeout, LAUNCH_GRACE_MS + 250L);
 
         IntentFilter filter = new IntentFilter();
         filter.addAction(KeepService.BROADCAST_STATE);
@@ -157,7 +164,7 @@ public final class SessionActivity extends Activity {
         KeepService svc = KeepService.get();
         if (svc == null || !KeepService.hasActiveSession()) {
             if (SystemClock.elapsedRealtime() >= launchGraceUntilMs) {
-                finish();
+                showLaunchFailure();
                 return;
             }
         } else {
@@ -197,6 +204,7 @@ public final class SessionActivity extends Activity {
     @Override
     protected void onDestroy() {
         main.removeCallbacks(hudTicker);
+        main.removeCallbacks(launchTimeout);
         try { unregisterReceiver(stateRx); } catch (Throwable ignored) {}
         releaseLocalSurface();
         super.onDestroy();
@@ -1057,7 +1065,7 @@ public final class SessionActivity extends Activity {
     private void syncFromService() {
         KeepService svc = KeepService.get();
         if (svc == null || !KeepService.hasActiveSession()) {
-            if (SystemClock.elapsedRealtime() >= launchGraceUntilMs) finish();
+            if (launchGraceUntilMs > 0L && SystemClock.elapsedRealtime() >= launchGraceUntilMs) showLaunchFailure();
             return;
         }
         KeepProtocol.Snapshot sn = KeepService.getSnapshot();
@@ -1070,6 +1078,7 @@ public final class SessionActivity extends Activity {
         }
         if (!running) return;
         launchGraceUntilMs = 0L;
+        main.removeCallbacks(launchTimeout);
 
         if ((sn.vdW != appliedBufW || sn.vdH != appliedBufH) && activeSt != null && sn.vdW > 0 && sn.vdH > 0) {
             appliedBufW = sn.vdW;
@@ -1091,6 +1100,17 @@ public final class SessionActivity extends Activity {
         refreshTapEditorUi();
         refreshFpsActionTint();
         updateHud();
+    }
+
+    private void showLaunchFailure() {
+        if (bootLabel == null || isFinishing() || isDestroyed()) return;
+        launchGraceUntilMs = 0L;
+        main.removeCallbacks(launchTimeout);
+        bootLabel.animate().cancel();
+        bootLabel.setText("Shizuku no respondió · toca para volver");
+        bootLabel.setAlpha(1f);
+        bootLabel.setVisibility(View.VISIBLE);
+        bootLabel.setOnClickListener(v -> finish());
     }
 
     private void fitSurfaceBounds() {
