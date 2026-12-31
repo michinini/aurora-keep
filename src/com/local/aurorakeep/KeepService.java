@@ -47,6 +47,7 @@ public final class KeepService extends Service {
     public static final String BROADCAST_STATS   = "com.local.aurorakeep.action.STATS";
 
     public static final long CURTAIN_DELAY_MS = 30_000L;
+    private static final long SHIZUKU_BIND_TIMEOUT_MS = 14_000L;
     private static final String CHANNEL_ID = "aurora_keep_session";
     private static final int NOTIF_ID = 4101;
     private static final long ORIENT_COOLDOWN_MS = 1800L;
@@ -60,6 +61,11 @@ public final class KeepService extends Service {
     private volatile KeepProtocol.Client agent;
     private boolean binding = false;
     private boolean inForeground = false;
+    private final Runnable bindTimeout = () -> {
+        if (!binding || (agent != null && agent.isAlive())) return;
+        binding = false;
+        failLaunch("Shizuku daemon timed out. Restart Shizuku and try again.");
+    };
 
     private PowerManager.WakeLock cpuLock;
     private WifiManager.WifiLock wifiLock;
@@ -85,6 +91,7 @@ public final class KeepService extends Service {
     private final ServiceConnection conn = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
+            main.removeCallbacks(bindTimeout);
             binding = false;
             KeepProtocol.Client c = new KeepProtocol.Client(binder);
             c.registerClient(clientToken);
@@ -105,6 +112,7 @@ public final class KeepService extends Service {
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
+            main.removeCallbacks(bindTimeout);
             binding = false;
             agent = null;
             snap = null;
@@ -117,6 +125,7 @@ public final class KeepService extends Service {
 
     private final Shizuku.OnBinderReceivedListener binderRx = this::ensureAgentBound;
     private final Shizuku.OnBinderDeadListener binderDead = () -> main.post(() -> {
+        main.removeCallbacks(bindTimeout);
         binding = false;
         agent = null;
         clearLocalState();
@@ -298,8 +307,11 @@ public final class KeepService extends Service {
             if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
                 binding = true;
                 Shizuku.bindUserService(serviceArgs, conn);
+                main.removeCallbacks(bindTimeout);
+                main.postDelayed(bindTimeout, SHIZUKU_BIND_TIMEOUT_MS);
             }
         } catch (Throwable ignored) {
+            main.removeCallbacks(bindTimeout);
             binding = false;
         }
     }
